@@ -361,7 +361,9 @@ sandbox refuses Git: not seen in these runs.
 
 Since `amalgm.9` (stage 5), a write that is not allowed to ask stops
 instead (section 3, "The stop"); since `amalgm.10` a read runs without a
-turn, silently, with optional locks off. To let agents write without leaving their sandbox, add the endpoint
+turn, silently, with optional locks off; since `amalgm.11` `diff` and
+`describe --dirty` honour that too, so a fenced read never rewrites the
+index. To let agents write without leaving their sandbox, add the endpoint
 to each agent's sandbox allowance; on Windows, serve the endpoint with the
 helper.
 
@@ -413,7 +415,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.10`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.11`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the gate off
