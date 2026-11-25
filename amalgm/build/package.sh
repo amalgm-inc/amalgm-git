@@ -14,7 +14,10 @@ PA=${2:?platform-arch}
 OUT=${3:?out-dir}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 X=; case $PA in win32-*) X=.exe ;; esac
-VER=$("$PREFIX/bin/git$X" version | sed 's/^git version //')
+# the version the build stamped, read without running the build (a cross
+# build cannot run here)
+VER=$(sed -n 's/^GIT_VERSION *= *//p' "$ROOT/GIT-VERSION-FILE")
+[ -n "$VER" ] || { echo "no GIT_VERSION in $ROOT/GIT-VERSION-FILE" >&2; exit 1; }
 # npm wants semver: 2.56.1.vfs.0.1.amalgm.4 -> 2.56.1-vfs.0.1.amalgm.4
 NPMVER=$(echo "$VER" | sed 's/^\([0-9]*\.[0-9]*\.[0-9]*\)\./\1-/')
 case $PA in
