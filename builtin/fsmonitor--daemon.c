@@ -18,6 +18,7 @@
 #include "simple-ipc.h"
 #include "strmap.h"
 #include "run-command.h"
+#include "amalgm-baton.h"
 #include "trace.h"
 #include "trace2.h"
 
@@ -1298,6 +1299,7 @@ static int fsmonitor_run_daemon(void)
 	const char *home;
 	int err;
 
+	amalgm_baton_release();	/* a watcher must not hold the baton */
 	memset(&state, 0, sizeof(state));
 
 	hashmap_init(&state.cookies, cookies_cmp, NULL, 0);
