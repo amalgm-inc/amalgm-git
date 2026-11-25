@@ -11,8 +11,8 @@ Our Git asks the runtime for a **turn** before it uses a covered
 repository, and keeps that turn until it exits. This file is the whole
 contract. `amalgm-baton.c` is our Git's side; the runtime's side lives in
 the Amalgm runtime. This file states what our Git promises and what it
-expects. It states no policy: which commands read or write, and when the
-runtime says go, belong to the runtime.
+expects. Which commands read is our Git's one list (section 3), sent with
+every ask; when to say go belongs to the runtime.
 
 There are no lock files, no turn files and no polling. The turn is one
 connection.
@@ -28,7 +28,7 @@ worktree; the directory itself for a bare repository) carries the **gate**:
 	repositoryformatversion = 2
 [extensions]
 	amalgm = <id>
-	objectFormat = needs-amalgm-git
+	objectFormat = needs-amalgm-git-do-not-remove
 [index]
 	version = 4
 ```
@@ -41,13 +41,13 @@ and its index is written at version 4.
   apart by their common directory.
 - `repositoryformatversion = 2` is a version no other Git reads. Our Git
   reads version 2 only when the tag is there.
-- `objectFormat = needs-amalgm-git` names the hash (SHA-1); a SHA-256
-  repository carries `needs-amalgm-git-sha256`. Our Git reads these two
+- `objectFormat = needs-amalgm-git-do-not-remove` names the hash (SHA-1); a SHA-256
+  repository carries `needs-amalgm-git-sha256-do-not-remove`. Our Git reads these two
   names as SHA-1 and SHA-256. Every other Git stops at the value and prints
   it, so the person reads what to do:
 
   ```
-  error: invalid value for 'extensions.objectformat': 'needs-amalgm-git'
+  error: invalid value for 'extensions.objectformat': 'needs-amalgm-git-do-not-remove'
   fatal: bad config line 9 in file .git/config
   ```
 
@@ -69,7 +69,7 @@ git update-index --index-version 4
 git config core.repositoryformatversion 1
 git config extensions.amalgm <id>
 git config core.repositoryformatversion 2
-git config extensions.objectFormat needs-amalgm-git    # or needs-amalgm-git-sha256
+git config extensions.objectFormat needs-amalgm-git-do-not-remove    # or needs-amalgm-git-sha256-do-not-remove
 ```
 
 Taking it off is section 8.
@@ -130,10 +130,13 @@ and then, before it reads anything else of the repository:
 4. **Ask.** Connect to the endpoint and write one line:
 
    ```
-   amalgm 1 <id> <command> <commondir>\n
+   amalgm 2 <id> <read|write> <command> <commondir>\n
    ```
 
    - `<id>`: the tag's value.
+   - `<read|write>`: whether this command only reads, by our Git's one list
+     (below, "Which commands read"). The runtime acts on this word and keeps
+     no list of its own.
    - `<command>`: the name of the Git command this process runs, as Git
      knows it (`status`, `commit`, `upload-pack`, `fsmonitor--daemon`),
      after aliases. `alias` for a `!` alias, which runs a shell command. The
@@ -168,7 +171,7 @@ and then, before it reads anything else of the repository:
    | `g` or any byte but `w` | go | holds the turn; step 5 |
    | No endpoint is set | no runtime on this computer | goes on, silently |
    | No such socket or pipe; the socket refuses (`ENOENT`, `ECONNREFUSED`, `ERROR_FILE_NOT_FOUND`) | nobody listening | goes on, silently |
-   | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | a write stops; a read warns and runs without a turn (below) |
+   | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | a write stops; a read runs, silently, with optional locks off (below) |
    | The runtime closes without a byte | the runtime stopped mid-ask | one warning; runs without a turn |
    | No byte by the deadline | the runtime is stuck | one warning; runs without a turn |
    | `w` keeps coming past the overall cap | the runtime keeps this Git out too long | one warning; runs without a turn |
@@ -181,14 +184,17 @@ and then, before it reads anything else of the repository:
    opens the repository, before it reads or writes anything of it. It exits
    128 with the message of section 6, and the repository stays byte for
    byte as it was. The person, or the agent, runs the same command again
-   outside the sandbox, where it asks and goes. Only the first repository
+   outside the sandbox, where it asks and goes. A read whose ask is not
+   allowed runs, says nothing, and runs as `GIT_OPTIONAL_LOCKS=0` does, so a
+   `status` nobody asked to write does not rewrite the index. Only the first repository
    a process opens can stop it; a repository it reaches later (a
    submodule, after work began) warns and runs without a turn, so a stop
    never leaves a command half done. A runtime that is not there
    (`ENOENT`, `ECONNREFUSED`, no endpoint) stops nothing.
 
-   Which commands read is decided from the command line alone, by the
-   command and its arguments (`amalgm_command_reads`): `status`, `log`,
+   **Which commands read** is decided from the command line alone, by the
+   command and its arguments (`amalgm_command_reads`, the one list: the
+   runtime reads the verdict from the ask and keeps none): `status`, `log`,
    `diff`, `show`, `rev-parse`, `ls-files` and the other commands that never
    write; `config --get`, `branch` and `tag` that only list, `stash list`,
    `worktree list`, `remote -v`, `submodule status` and the like. Any
@@ -259,7 +265,7 @@ From the helper:
 | Line | Meaning |
 | --- | --- |
 | `ready` | listening |
-| `ask <n> <id> <command> <commondir>` | Git number `<n>` asked (section 3, step 4) |
+| `ask <n> <id> <read\|write> <command> <commondir>` | Git number `<n>` asked (section 3, step 4) |
 | `exit <n>` | Git `<n>` closed its connection: it ended or let go |
 | `error <words>` | a line the helper could not act on, or the endpoint is in use |
 
@@ -354,33 +360,46 @@ Every Git that ran or was refused without asking printed the one warning
 sandbox refuses Git: not seen in these runs.
 
 Since `amalgm.9` (stage 5), a write that is not allowed to ask stops
-instead (section 3, "The stop"); a read runs without a turn and says so
-once. To let agents write without leaving their sandbox, add the endpoint
+instead (section 3, "The stop"); since `amalgm.10` a read runs without a
+turn, silently, with optional locks off. To let agents write without leaving their sandbox, add the endpoint
 to each agent's sandbox allowance; on Windows, serve the endpoint with the
 helper.
 
 ## 6. Warnings and the stop
 
 Our Git fails a command because of the turn in one case only: a write that
-is not allowed to ask (section 3, "The stop"). It prints, and exits 128:
+is not allowed to ask (section 3, "The stop"). It exits 128 and prints five
+lines, each starting `amalgm:`, written for the agent that ran it:
 
 ```
-fatal: amalgm: 'git <command>' changes the Amalgm-synced repository '<worktree>', so it must first
-ask the Amalgm runtime for its turn. This process is not allowed to reach the runtime at '<endpoint>' (<reason>),
-most likely because it runs in a sandbox.
-Nothing was changed. Run the same command again outside the sandbox.
+fatal: amalgm: 'git <command>' changes '<worktree>', a repository Amalgm keeps in sync, so Git must first ask the Amalgm runtime for its turn. This sandbox does not let it reach '<endpoint>' (<reason>). Nothing was changed.
+amalgm: to go on, run this same command again outside the sandbox; the person approves it. Run again inside the sandbox, it fails the same way.
+amalgm: until then the person approves it each time.
+amalgm: do not use another Git, edit .git/config or its extensions, set variables to skip the turn, or change sandbox settings yourself.
+amalgm: how to fix this for good: the amalgm-files skill, references/git.md, "Git refused in a sandbox"
 ```
 
-With a tag that is not a valid id, the middle sentence is `Its
-extensions.amalgm is not a valid tag, so Git cannot ask.`
+Two lines follow the agent, told apart by what each agent sets for the
+commands it runs (`CODEX_SANDBOX` or `CODEX_SANDBOX_NETWORK_DISABLED` for
+Codex, `CLAUDECODE=1` for Claude Code; both or neither: the lines above):
+
+- Codex: `amalgm: to go on, run this same command again with escalated
+  permissions; the person approves it. ...`
+- Claude Code on macOS: `amalgm: to stop this for good, ask the person to run
+  'amalgm setup', which lets Git ask from inside the sandbox.` (Setup names
+  the endpoint in Claude Code's `sandbox.network.allowUnixSockets`.)
+
+A write whose tag is not a valid id stops with `fatal: amalgm: '<gitdir>' has
+an extensions.amalgm that is not a valid tag, so Git cannot ask for its
+turn. Nothing was changed.`
 
 Otherwise, when something is wrong it says so once, on standard error, and
 goes on without a turn:
 
 | Situation | Warning |
 | --- | --- |
-| A read, or a later repository, not allowed to ask | `amalgm: This process is not allowed to reach the runtime at '<endpoint>' (<reason>), most likely because it runs in a sandbox; reading without a turn` (`running` for a later repository of a write) |
-| The tag is not a valid id (a read, or a later repository) | `amalgm: Its extensions.amalgm is not a valid tag, so Git cannot ask; reading without a turn` |
+| A later repository of a write not allowed to ask | `amalgm: This sandbox does not let it reach '<endpoint>' (<reason>); running without a turn` (a read says nothing) |
+| The tag is not a valid id (a read, or a later repository) | `amalgm: '<gitdir>' has an extensions.amalgm that is not a valid tag; running without a turn` |
 | The ask failed some other way | `amalgm: cannot ask the runtime at '<endpoint>' (<reason>); running without a turn` |
 | The deadline passed | `amalgm: no answer from the runtime for '<dir>'; running without a turn` |
 | The runtime closed without a byte | `amalgm: the runtime closed without answering for '<dir>'; running without a turn` |
@@ -394,7 +413,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.9`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.10`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the gate off

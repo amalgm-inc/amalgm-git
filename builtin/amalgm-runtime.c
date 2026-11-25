@@ -33,7 +33,7 @@
 #include <poll.h>
 #endif
 
-#define MAX_ASK 65536	/* "amalgm 1 " + id + command + a path */
+#define MAX_ASK 65536	/* "amalgm 2 " + id + read|write + command + a path */
 
 static unsigned long asks;
 static int draining;		/* standard input closed: go to all, then exit */
@@ -63,20 +63,23 @@ static void say(const char *fmt, ...)
 	fflush(stdout);
 }
 
-/* "amalgm 1 <id> <command> <commondir>" -> the words of an ask line */
+/* "amalgm 2 <id> <read|write> <command> <commondir>" -> the words of an ask line */
 static int parse_ask(const char *line, struct strbuf *words)
 {
-	const char *id, *cmd, *dir;
+	const char *id, *verdict, *cmd, *dir;
 
-	if (!skip_prefix(line, "amalgm 1 ", &id))
+	if (!skip_prefix(line, "amalgm 2 ", &id))
 		return -1;
-	cmd = strchr(id, ' ');
-	if (!cmd || cmd == id)
+	verdict = strchr(id, ' ');
+	if (!verdict || verdict == id)
 		return -1;
-	dir = strchr(++cmd, ' ');
+	verdict++;
+	if (!skip_prefix(verdict, "read ", &cmd) && !skip_prefix(verdict, "write ", &cmd))
+		return -1;
+	dir = strchr(cmd, ' ');
 	if (!dir || dir == cmd || !dir[1])
 		return -1;
-	strbuf_addstr(words, id);
+	strbuf_add(words, id, verdict - 1 - id);
 	return 0;
 }
 
@@ -181,7 +184,7 @@ static DWORD WINAPI conn_thread(void *data)
 			c->n = ++asks;
 			c->link = conns;
 			conns = c;
-			say("ask %lu %s", c->n, line.buf + strlen("amalgm 1 "));
+			say("ask %lu %s", c->n, line.buf + strlen("amalgm 2 "));
 			if (draining)
 				give(c, 'g');
 		} else {
@@ -433,7 +436,7 @@ static int conn_read(struct conn *c)
 		}
 	}
 	c->n = ++asks;
-	say("ask %lu %s", c->n, c->buf.buf + strlen("amalgm 1 "));
+	say("ask %lu %s", c->n, c->buf.buf + strlen("amalgm 2 "));
 	strbuf_release(&c->buf);
 	if (draining)
 		give(c, 'g');

@@ -19,6 +19,7 @@
 #include "amalgm-baton.h"
 #include "abspath.h"
 #include "config.h"
+#include "environment.h"
 #include "gettext.h"
 #include "parse.h"
 #include "string-list.h"
@@ -885,26 +886,62 @@ static struct amalgm_hold *amalgm_remember(const char *key, const char *dir,
 	return h;
 }
 
-/*
- * A write that cannot ask stops, before it touches anything, when `may_stop`;
- * a read, or a later ask, warns and runs without a turn.
- */
-static void amalgm_cannot_ask(const struct amalgm_hold *h, int may_stop,
-			      const char *what)
+/* which agent's sandbox this is, by what each agent sets for its commands; NULL when unsure */
+static const char *amalgm_agent(void)
 {
-	if (may_stop && !amalgm_reads) {
-		struct strbuf at = STRBUF_INIT;
+	int codex = !!getenv("CODEX_SANDBOX") || !!getenv("CODEX_SANDBOX_NETWORK_DISABLED");
+	int claude = git_env_bool("CLAUDECODE", 0);
 
-		strbuf_add_absolute_path(&at, h->dir);
-		strbuf_strip_suffix(&at, "/.git");
-		/* nothing is touched yet: Git asks while it opens the repository */
-		die(_("amalgm: 'git %s' changes the Amalgm-synced repository '%s', so it must first\n"
-		      "ask the Amalgm runtime for its turn. %s.\n"
-		      "Nothing was changed. Run the same command again outside the sandbox."),
-		    amalgm_cmd, at.buf, what);
+	if (codex == claude)
+		return NULL;	/* neither, or both: say what holds for any agent */
+	return codex ? "codex" : "claude";
+}
+
+/*
+ * A write whose ask the sandbox refused stops, before it touches anything,
+ * and tells the agent the clean fix; the words are stable, each line starts
+ * "amalgm:".
+ */
+static NORETURN void amalgm_stop(const struct amalgm_hold *h, const char *reach)
+{
+	struct strbuf at = STRBUF_INIT, msg = STRBUF_INIT;
+	const char *agent = amalgm_agent();
+
+	strbuf_add_absolute_path(&at, h->dir);
+	strbuf_strip_suffix(&at, "/.git");
+	strbuf_addf(&msg, _("amalgm: 'git %s' changes '%s', a repository Amalgm keeps in sync, so Git must first ask the Amalgm runtime for its turn. %s. Nothing was changed.\n"),
+		    amalgm_cmd, at.buf, reach);
+	if (agent && !strcmp(agent, "codex"))
+		strbuf_addstr(&msg, _("amalgm: to go on, run this same command again with escalated permissions; the person approves it. Run again inside the sandbox, it fails the same way.\n"));
+	else
+		strbuf_addstr(&msg, _("amalgm: to go on, run this same command again outside the sandbox; the person approves it. Run again inside the sandbox, it fails the same way.\n"));
+#ifdef __APPLE__
+	if (agent && !strcmp(agent, "claude"))
+		strbuf_addstr(&msg, _("amalgm: to stop this for good, ask the person to run 'amalgm setup', which lets Git ask from inside the sandbox.\n"));
+	else
+#endif
+		strbuf_addstr(&msg, _("amalgm: until then the person approves it each time.\n"));
+	strbuf_addstr(&msg, _("amalgm: do not use another Git, edit .git/config or its extensions, set variables to skip the turn, or change sandbox settings yourself.\n"));
+	strbuf_addstr(&msg, _("amalgm: how to fix this for good: the amalgm-files skill, references/git.md, \"Git refused in a sandbox\""));
+	strbuf_release(&at);
+	die("%s", msg.buf);
+}
+
+/*
+ * The sandbox refused the ask. A write stops when `may_stop`; a read runs,
+ * silently, with optional locks off, so nothing it was not asked to change
+ * changes (a status that refreshes the index would).
+ */
+static void amalgm_fenced(const struct amalgm_hold *h, int may_stop,
+			  const char *reach)
+{
+	if (amalgm_reads) {
+		setenv(GIT_OPTIONAL_LOCKS_ENVIRONMENT, "0", 1);
+		return;
 	}
-	warning(_("amalgm: %s; %s without a turn"), what,
-		amalgm_reads ? "reading" : "running");
+	if (may_stop)
+		amalgm_stop(h, reach);
+	warning(_("amalgm: %s; running without a turn"), reach);
 }
 
 /* ask for `h`'s turn; 1 when this process asked */
@@ -919,10 +956,11 @@ static int amalgm_ask_for(const char *key, struct amalgm_hold *h, int may_stop)
 	if (!endpoint)
 		return 0;	/* no runtime on this computer */
 	if (!amalgm_valid_id(h->id)) {
-		char *what = xstrfmt(_("Its extensions.amalgm is not a valid tag, so Git cannot ask"));
-
-		amalgm_cannot_ask(h, may_stop, what);
-		free(what);
+		if (may_stop && !amalgm_reads)
+			die(_("amalgm: '%s' has an extensions.amalgm that is not a valid tag, so Git cannot ask for its turn. Nothing was changed."),
+			    h->dir);
+		warning(_("amalgm: '%s' has an extensions.amalgm that is not a valid tag; running without a turn"),
+			h->dir);
 		return 0;
 	}
 	abs = absolute_pathdup(h->dir);
@@ -931,7 +969,8 @@ static int amalgm_ask_for(const char *key, struct amalgm_hold *h, int may_stop)
 		free(abs);
 		return 0;
 	}
-	line = xstrfmt("amalgm 1 %s %s %s\n", h->id, amalgm_cmd, abs);
+	line = xstrfmt("amalgm 2 %s %s %s %s\n", h->id, amalgm_reads ? "read" : "write",
+		       amalgm_cmd, abs);
 	free(abs);
 	asked = amalgm_ask(endpoint, line, &h->conn, &why);
 	free(line);
@@ -946,11 +985,10 @@ static int amalgm_ask_for(const char *key, struct amalgm_hold *h, int may_stop)
 			h->dir);
 		break;
 	case ASK_DENIED: {
-		char *what = xstrfmt(_("This process is not allowed to reach the runtime at '%s' (%s),\n"
-				       "most likely because it runs in a sandbox"),
+		char *what = xstrfmt(_("This sandbox does not let it reach '%s' (%s)"),
 				     endpoint, why.buf);
 
-		amalgm_cannot_ask(h, may_stop, what);
+		amalgm_fenced(h, may_stop, what);
 		free(what);
 		break;
 	}
