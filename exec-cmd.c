@@ -338,6 +338,14 @@ void setup_path(void)
 
 	git_set_exec_path(exec_path);
 	add_path(&new_path, exec_path);
+#ifdef RUNTIME_PREFIX
+	/*
+	 * Amalgm: the folder this git runs from comes next, so a child that
+	 * runs `git` finds this same git wherever the install was moved, and
+	 * the exec path needs no copy of it.
+	 */
+	add_path(&new_path, executable_dirname);
+#endif
 
 	if (old_path)
 		strbuf_addstr(&new_path, old_path);

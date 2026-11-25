@@ -286,7 +286,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.4`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.5`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the tag off by hand
@@ -318,3 +318,32 @@ git config -f .git/config core.repositoryformatversion 0
 - Git sends the command name only. The first word after it (`stash push`,
   `remote add`) would cost nothing to send, but options may stand before it
   (`git stash -q list`), so it is not sent.
+
+## 10. The install
+
+Each system's install is one folder that runs from wherever it is put: no
+file in it names a path from the build machine (RUNTIME_PREFIX). The runtime
+runs `<install>/bin/git` (`bin\git.exe` and its DLLs on Windows) and reads
+the system configuration from `<install>/etc/gitconfig`, which ships empty.
+It ships as the npm package `@amalgm/git-<platform>-<arch>` (darwin-arm64,
+darwin-x64, linux-x64, linux-arm64, win32-x64), built by
+`amalgm/build/package.sh`, with that folder at the package's top, Git's
+licence as `LICENSE` and each bundled library's licence under
+`share/licenses`. An npm package carries no links, so there are no dashed
+copies of builtins: each link of the install becomes a two-line script.
+
+Two changes keep it whole without them:
+
+- A child that runs `git` (a remote helper, auto maintenance, an internal
+  command) finds the same git: after the exec path, the folder git runs
+  from goes on `PATH` (`exec-cmd.c`).
+- A local clone, fetch, push or `archive --remote` runs this git's own
+  `upload-pack`, `receive-pack` or `upload-archive` as `git <builtin>`,
+  with no shell and no dashed program on `PATH` (`connect.c`). A configured
+  `--upload-pack` or `--receive-pack` still runs through the shell, as does
+  every program over ssh, where the server names its own.
+
+The Windows install has no `sh`. Git runs a hook, a `!` alias, an editor or
+a pager directly when its command line holds no shell metacharacter (space,
+quote, backslash, `$`, `|`, `;` and the like); one that needs a shell fails
+unless an `sh` is on `PATH`.

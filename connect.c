@@ -1534,6 +1534,8 @@ struct child_process *git_connect(int fd[2], const char *url,
 			conn->trace2_child_class = "transport/ssh";
 			fill_ssh_args(conn, ssh_host, port, version, flags);
 		} else {
+			const char *builtin;
+
 			transport_check_allowed("file");
 			conn->trace2_child_class = "transport/file";
 			if (version > 0) {
@@ -1541,8 +1543,24 @@ struct child_process *git_connect(int fd[2], const char *url,
 					     GIT_PROTOCOL_ENVIRONMENT "=version=%d",
 					     version);
 			}
+			/*
+			 * Amalgm: a local transport runs this same git's own
+			 * builtin, with no shell and no dashed program on PATH.
+			 * Only the three default programs; a configured
+			 * --upload-pack or --receive-pack keeps its shell.
+			 */
+			if (skip_prefix(prog, "git-", &builtin) &&
+			    (!strcmp(builtin, "upload-pack") ||
+			     !strcmp(builtin, "receive-pack") ||
+			     !strcmp(builtin, "upload-archive"))) {
+				conn->use_shell = 0;
+				conn->git_cmd = 1;
+				strvec_pushl(&conn->args, builtin, path, NULL);
+				strbuf_reset(&cmd);
+			}
 		}
-		strvec_push(&conn->args, cmd.buf);
+		if (cmd.len)
+			strvec_push(&conn->args, cmd.buf);
 
 		if (start_command(conn))
 			die(_("unable to fork"));
