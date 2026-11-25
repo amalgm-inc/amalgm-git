@@ -280,6 +280,12 @@ char *git_shell_path(void)
 	return xstrdup(SHELL_PATH);
 #else
 	char *p = locate_in_PATH("sh");
+	/*
+	 * With no sh on PATH (amalgm's Windows install ships none), name
+	 * it bare: the spawn then fails with an error, not a crash.
+	 */
+	if (!p)
+		return xstrdup("sh");
 	convert_slashes(p);
 	return p;
 #endif
