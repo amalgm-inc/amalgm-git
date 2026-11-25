@@ -91,9 +91,11 @@ and then, before it reads anything else of the repository:
    - `<command>`: the name of the Git command this process runs, as Git
      knows it (`status`, `commit`, `upload-pack`, `fsmonitor--daemon`),
      after aliases. `alias` for a `!` alias, which runs a shell command. The
-   command's own name for a dashed command Git starts as a child
-   (`submodule`, `lfs`): Git finds the repository it runs in, asks for it
-   before the child starts, and holds the turn until the child ends.
+     command's own name for a dashed command Git starts as a child
+     (`submodule`, `lfs`): when `git-<command>` is on Git's path, Git finds
+     the repository it runs in, asks for it before the child starts, and
+     holds the turn until the child ends. When it is not, the name is an
+     alias and asks as one.
      `-` when the process is not a Git command (a program linked with Git's
      library).
    - `<commondir>`: the absolute path of the common Git directory as this
@@ -283,7 +285,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.6`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.7`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the tag off by hand

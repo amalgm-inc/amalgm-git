@@ -904,12 +904,41 @@ static void handle_builtin(struct strvec *args)
  * builtin does, and holds it until it ends; a Git it runs on that
  * repository skips. Finding the repository changes nothing here.
  */
+static int amalgm_dashed_exists(const char *name)
+{
+	const char *path = getenv("PATH");
+	struct strbuf file = STRBUF_INIT;
+	int found = 0;
+
+	while (path && *path && !found) {
+		const char *end = strchrnul(path, PATH_SEP);
+
+		if (end != path) {
+			strbuf_reset(&file);
+			strbuf_addf(&file, "%.*s/git-%s", (int)(end - path), path, name);
+			found = is_executable(file.buf);
+#ifdef GIT_WINDOWS_NATIVE
+			if (!found) {
+				strbuf_addstr(&file, ".exe");
+				found = is_executable(file.buf);
+			}
+#endif
+		}
+		path = *end ? end + 1 : end;
+	}
+	strbuf_release(&file);
+	return found;
+}
+
 static void amalgm_baton_dashed(const char *name)
 {
 	struct strbuf commondir = STRBUF_INIT, gitdir = STRBUF_INIT;
 	struct strbuf config = STRBUF_INIT;
 	struct repository_format format = REPOSITORY_FORMAT_INIT;
 
+	/* No git-<name>: an alias of that name runs next and asks for itself. */
+	if (!amalgm_dashed_exists(name))
+		return;
 	amalgm_baton_command(name);
 	if (!discover_git_directory(&commondir, &gitdir)) {
 		strbuf_addf(&config, "%s/config", commondir.buf);
