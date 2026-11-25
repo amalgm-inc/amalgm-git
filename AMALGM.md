@@ -343,7 +343,8 @@ git config -f .git/config core.repositoryformatversion 0
 Each system's install is one folder that runs from wherever it is put: no
 file in it names a path from the build machine (RUNTIME_PREFIX). The runtime
 runs `<install>/bin/git` (`bin\git.exe` and its DLLs on Windows) and reads
-the system configuration from `<install>/etc/gitconfig`, which ships empty.
+the system configuration from `<install>/etc/gitconfig`. The package ships
+that file empty; `amalgm.endpoint` is written into it there (section 2).
 It ships as the npm package `@amalgm/git-<platform>-<arch>` (darwin-arm64,
 darwin-x64, linux-x64, linux-arm64, win32-x64), built by
 `amalgm/build/package.sh`, with that folder at the package's top, Git's
@@ -368,3 +369,72 @@ quote, backslash, `$`, `|`, `;` and the like); one that needs a shell fails
 unless an `sh` is on `PATH`. So do the commands Git itself writes in shell
 (`git submodule`, `git mergetool`, `git filter-branch`, and the rest of
 Git's `git-*.sh`).
+
+### Measured (amalgm.7, 2026-11-25)
+
+Package sizes, as npm `.tgz`:
+
+| Package | Packed bytes | Unpacked bytes | Files |
+| --- | ---: | ---: | ---: |
+| darwin-arm64 | 6,318,080 | 12,407,345 | 75 |
+| darwin-x64 | 6,778,880 | 13,259,167 | 75 |
+| linux-arm64 | 6,874,704 | 13,736,157 | 75 |
+| linux-x64 | 7,057,058 | 14,196,260 | 75 |
+| win32-x64 | 21,262,954 | 46,880,837 | 118 |
+
+Transports, each checked against github.com:
+
+- HTTPS `ls-remote` returns the tag on Linux, Mac and Windows
+  (`git-remote-https` ships in every package).
+- SSH runs the system `ssh` (Linux OpenSSH 9.2p1, Mac OpenSSH 9.9p2,
+  Windows `C:\Windows\System32\OpenSSH\ssh.exe`) and reaches GitHub, which
+  answers `Permission denied (publickey)` to a box with no key. Stock Git
+  answers the same.
+- On Windows, a `GIT_SSH_COMMAND` holding a space (`ssh -o BatchMode=yes`)
+  ends our Git with 0xC0000005 instead of an error, because there is no
+  `sh`. A bare program path works.
+
+Time per command, as a median over 200 runs (40 for `status` on the large
+repository). Covered means tagged, with the stand-in runtime listening.
+
+| System | Command | Stock | Ours, untagged | Ours, covered |
+| --- | --- | ---: | ---: | ---: |
+| Linux (Fly shared CPU, stock 2.39.5) | rev-parse, small | 1.54 ms | 1.92 ms | 2.16 ms |
+| | status, small | 2.07 ms | 2.31 ms | 2.56 ms |
+| | rev-parse, large | 1.50 ms | 1.87 ms | 2.12 ms |
+| | status, large | 15.74 ms | 15.70 ms | 15.80 ms |
+| Mac (AWS M-series, stock 2.56.1) | rev-parse, small | 2.80 ms | 2.56 ms | 2.71 ms |
+| | status, small | 3.53 ms | 3.12 ms | 3.27 ms |
+| | rev-parse, large | 3.00 ms | 2.73 ms | 2.90 ms |
+| | status, large | 14.18 ms | 13.30 ms | 13.47 ms |
+| Windows (AWS, stock 2.56.0.windows.4, named pipe) | rev-parse, small | 29.56 ms | 16.69 ms | 17.11 ms |
+| | status, small | 33.47 ms | 19.19 ms | 18.60 ms |
+| | rev-parse, large | 30.77 ms | 24.11 ms | 18.27 ms |
+| | status, large | 71.50 ms | 173.87 ms | 172.57 ms |
+
+The ask adds about 0.25 ms on Linux and 0.15 ms on Mac. On Windows the
+difference is inside run-to-run noise (between -0.6 and +0.4 ms on the small
+repository).
+
+Stock's large-repository `status` on Windows was 175 to 186 ms in the
+Stage 1b runs and 71.5 ms in this one, while ours stayed at 165 to 174 ms.
+Git for Windows' system configuration sets `core.fscache=true` (along with
+`core.symlinks`, `core.longpaths`, `core.autocrlf`, `http.sslBackend=schannel`
+and `credential.helper=manager`). Ours sets none of these.
+
+Setting and clearing the tag:
+
+| System | Through `git config`, median of 4 | One atomic rename |
+| --- | ---: | ---: |
+| Linux | 68.1 ms | 0.457 ms |
+| Mac | 13.9 ms | 1.0 ms |
+| Windows | 81.1 ms | 2.763 ms |
+
+On Windows the rename can fail with `Access is denied` while a reader holds
+`config` open. This happened in every Windows run of `mark.py`, both in
+Stage 1b and here. A reader that races the mark never failed: 245 of 245
+reads succeeded.
+
+A runtime write that waits for its turn behind a stream of `git status`
+commands waited 161 to 1,041 ms on Linux, 33 to 48 ms on Mac and 259 to
+459 ms on Windows.
