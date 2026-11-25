@@ -24,22 +24,22 @@ README is `README.microsoft-git.md`.
 ## What we add
 
 - `amalgm-baton.c` and `amalgm-baton.h`: taking turns with the runtime.
-- Two calls in `setup.c` and `repository.c`: take the baton before a
+- Two calls in `setup.c` and `repository.c`: ask for the turn before a
   repository's `config` is read, and accept `extensions.amalgm`.
-- One call each in `pager.c` and `builtin/fsmonitor--daemon.c`: let go of the
-  baton when Git only waits for the pager to close, and in the file watcher.
-- `builtin/amalgm-runtime.c`: `git amalgm-runtime`, the helper through which
-  the runtime answers Git and holds a repository while it writes, with no
-  native code in the runtime. It is listed in `git.c`, `builtin.h`,
+- One call each in `pager.c` and `builtin/fsmonitor--daemon.c`: close the
+  turn when Git only waits for the pager to close, and in the file watcher.
+- `builtin/amalgm-runtime.c`: `git amalgm-runtime`, a helper that listens
+  where Git asks and relays asks and answers to the runtime as lines; on
+  Windows its pipe lets a sandboxed Git ask, which Node cannot arrange. It is listed in `git.c`, `builtin.h`,
   `Makefile` and `meson.build`.
 - `amalgm/build/`: how we build it for each system.
 - `amalgm/notices/`: what each package bundles and under which licence.
 - `AMALGM.md`: the exact contract between this Git and the runtime. Read it
   before changing either side.
 
-A repository Amalgm does not cover (no `.git/.amalgm/baton/`) behaves exactly
-as in microsoft/git. The cost on a covered one is one file open and one lock,
-a few microseconds.
+A repository Amalgm does not cover (no `extensions.amalgm` in its config)
+behaves exactly as in microsoft/git. The cost on a covered one is one
+connection to the runtime and one byte back.
 
 ## Build
 

@@ -1,20 +1,17 @@
 /*
  * The Amalgm baton, our Git's side. AMALGM.md is the contract.
  *
- * A covered repository's config carries `extensions.amalgm = <id>`.
- * Before this process reads such a repository it asks the runtime, at the
- * endpoint named by the system config's `amalgm.endpoint`, with one line,
- * and waits for one byte. It keeps that connection open until it exits,
- * so the runtime learns when the command ends however it ends.
+ * A covered repository's config carries `extensions.amalgm`. Before this
+ * process reads such a repository it asks the runtime, at the endpoint
+ * named by the system config's `amalgm.endpoint`, with one line, and
+ * waits for `g`; each `w` means "still waiting" and restarts the
+ * deadline. It keeps that connection open until it exits, so the runtime
+ * learns when the command ends however it ends.
  *
- * It also takes `<commondir>/.amalgm/baton/lock` shared (after `gate`,
- * unless the runtime said go or a parent holds the baton), so a Git that
- * cannot reach the runtime never runs while the runtime writes.
- *
- * AMALGM_BATON lists the "dev:ino" of every common directory whose baton
- * a parent holds: a child (a hook, an alias) takes `lock` only, so it
- * never waits on its own parent. AMALGM_BATON_RUNTIME, set to anything,
- * means this Git is the runtime's own and takes nothing.
+ * AMALGM_BATON lists the "dev:ino" of every common directory a parent
+ * holds the turn for: a child (a hook, an alias) does not ask for those,
+ * so it never waits on its own parent. AMALGM_BATON_RUNTIME, set to
+ * anything, means this Git is the runtime's own and asks nothing.
  */
 #include "git-compat-util.h"
 #include "amalgm-baton.h"
@@ -27,13 +24,10 @@
 #include "trace.h"
 #include "wrapper.h"
 #ifndef GIT_WINDOWS_NATIVE
-#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <poll.h>
 #endif
-
-#define BATON_DIR "/.amalgm/baton"
 
 #ifdef GIT_WINDOWS_NATIVE
 typedef HANDLE amalgm_conn;
@@ -44,7 +38,6 @@ typedef int amalgm_conn;
 #endif
 
 struct amalgm_hold {
-	int lock;		/* `lock`, held shared, or -1 */
 	amalgm_conn conn;	/* the open ask, or NO_CONN */
 };
 
@@ -53,15 +46,10 @@ static struct string_list amalgm_held = STRING_LIST_INIT_DUP;
 static const char *amalgm_cmd = "-";
 static char *amalgm_endpoint;
 static int amalgm_endpoint_read;
-
-enum amalgm_try {
-	AMALGM_GOT = 0,
-	AMALGM_BUSY = 1,
-	AMALGM_UNSUPPORTED = -1,
-};
+static int amalgm_waiting_said;
 
 enum amalgm_ask {
-	ASK_GO,		/* a byte came */
+	ASK_GO,		/* `g`, or any byte but `w` */
 	ASK_NOBODY,	/* no endpoint, or nobody listens there */
 	ASK_DENIED,	/* a sandbox stands between Git and the runtime */
 	ASK_CLOSED,	/* the runtime let this Git go without a turn */
@@ -118,6 +106,19 @@ static uint64_t amalgm_left_ms(uint64_t end)
 	uint64_t now = getnanotime();
 
 	return now >= end ? 0 : (end - now) / 1000000 + 1;
+}
+
+/* the runtime's answer byte: 1 when it means "still waiting" (and restarts `*end`) */
+static int amalgm_still_waiting(char b, uint64_t *end, uint64_t wait_ns)
+{
+	if (b != 'w')
+		return 0;
+	if (!amalgm_waiting_said) {
+		amalgm_waiting_said = 1;
+		fprintf_ln(stderr, _("amalgm: waiting for this project's turn"));
+	}
+	*end = getnanotime() + wait_ns;
+	return 1;
 }
 
 /* "dev:ino" of the common directory (volume serial and file index on Windows) */
@@ -208,8 +209,9 @@ static int amalgm_io(HANDLE h, int writing, void *buf, DWORD len, uint64_t end,
 }
 
 static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
-				  uint64_t end, amalgm_conn *conn, struct strbuf *why)
+				  uint64_t wait_ns, amalgm_conn *conn, struct strbuf *why)
 {
+	uint64_t end = getnanotime() + wait_ns;
 	wchar_t wep[MAX_PATH];
 	HANDLE h;
 	DWORD err;
@@ -235,7 +237,9 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 	}
 	n = amalgm_io(h, 1, (void *)line, (DWORD)strlen(line), end, &err);
 	if (n >= 0)
-		n = amalgm_io(h, 0, &b, 1, end, &err);
+		do {
+			n = amalgm_io(h, 0, &b, 1, end, &err);
+		} while (n == 1 && amalgm_still_waiting(b, &end, wait_ns));
 	if (n == 1) {
 		*conn = h;
 		return ASK_GO;
@@ -275,8 +279,9 @@ static enum amalgm_ask amalgm_ask_errno(int e, struct strbuf *why)
 }
 
 static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
-				  uint64_t end, amalgm_conn *conn, struct strbuf *why)
+				  uint64_t wait_ns, amalgm_conn *conn, struct strbuf *why)
 {
+	uint64_t end = getnanotime() + wait_ns;
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	struct pollfd p;
 	enum amalgm_ask ret;
@@ -355,6 +360,8 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 		n = read(fd, &b, 1);
 		if (n < 0 && (errno == EINTR || errno == EAGAIN))
 			continue;
+		if (n == 1 && amalgm_still_waiting(b, &end, wait_ns))
+			continue;
 		break;
 	}
 	if (n == 1) {
@@ -373,41 +380,6 @@ static void amalgm_conn_close(amalgm_conn c)
 		close(c);
 }
 #endif
-
-/* shared, never blocking */
-static enum amalgm_try amalgm_try(int fd)
-{
-#ifdef GIT_WINDOWS_NATIVE
-	/* one byte at 4 GiB, past anything a file holds */
-	OVERLAPPED o = { .OffsetHigh = 1 };
-
-	if (LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_FAIL_IMMEDIATELY,
-		       0, 1, 0, &o))
-		return AMALGM_GOT;
-	switch (GetLastError()) {
-	case ERROR_LOCK_VIOLATION:
-	case ERROR_IO_PENDING:
-		return AMALGM_BUSY;
-	default:
-		errno = err_win_to_posix(GetLastError());
-		return AMALGM_UNSUPPORTED;
-	}
-#else
-	if (!flock(fd, LOCK_SH | LOCK_NB))
-		return AMALGM_GOT;
-	return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR ?
-		AMALGM_BUSY : AMALGM_UNSUPPORTED;
-#endif
-}
-
-static int amalgm_open(const char *dir, const char *name)
-{
-	char *p = xstrfmt("%s" BATON_DIR "/%s", dir, name);
-	int fd = open(p, O_RDONLY | O_CLOEXEC);
-
-	free(p);
-	return fd;
-}
 
 static int amalgm_listed(const char *key)
 {
@@ -435,75 +407,9 @@ static struct amalgm_hold *amalgm_remember(const char *key)
 {
 	struct amalgm_hold *h = xmalloc(sizeof(*h));
 
-	h->lock = -1;
 	h->conn = NO_CONN;
 	string_list_append(&amalgm_held, key)->util = h;
 	return h;
-}
-
-/*
- * Take `gate` (unless `gated`) and `lock` shared, until `end`. Returns the
- * held `lock`, -1 when there is no baton directory, -2 when it warned.
- */
-static int amalgm_lock(const char *dir, int gated, uint64_t end)
-{
-	int lock, gate = -1, nap = 1, ret = -2;
-	enum amalgm_try t;
-	struct stat st;
-	char *bd = xstrfmt("%s" BATON_DIR, dir);
-
-	if (stat(bd, &st) && errno == ENOENT) {
-		free(bd);
-		return -1;
-	}
-	free(bd);
-	lock = amalgm_open(dir, "lock");
-	if (lock < 0) {
-		warning_errno(_("amalgm: cannot lock the baton of '%s'; running uncovered"), dir);
-		return -2;
-	}
-	if (!gated) {
-		gate = amalgm_open(dir, "gate");
-		if (gate < 0) {
-			warning_errno(_("amalgm: cannot lock the baton of '%s'; running uncovered"), dir);
-			goto out;
-		}
-	}
-	for (;;) {
-		if (!gated) {
-			t = amalgm_try(gate);
-			if (t == AMALGM_UNSUPPORTED) {
-				warning_errno(_("amalgm: cannot lock the baton of '%s'; running uncovered"), dir);
-				goto out;
-			}
-			gated = t == AMALGM_GOT;
-		}
-		if (gated) {
-			t = amalgm_try(lock);
-			if (t == AMALGM_UNSUPPORTED) {
-				warning_errno(_("amalgm: cannot lock the baton of '%s'; running uncovered"), dir);
-				goto out;
-			}
-			if (t == AMALGM_GOT) {
-				ret = lock;
-				lock = -1;
-				goto out;
-			}
-		}
-		if (!amalgm_left_ms(end)) {
-			warning(_("amalgm: no answer for the baton of '%s'; running anyway"), dir);
-			goto out;
-		}
-		sleep_millisec(nap);
-		if (nap < 4)
-			nap *= 2;
-	}
-out:
-	if (lock >= 0)
-		close(lock);
-	if (gate >= 0)
-		close(gate);	/* lets go of `gate` */
-	return ret;
 }
 
 int amalgm_baton_take(const char *commondir, const char *id)
@@ -513,9 +419,9 @@ int amalgm_baton_take(const char *commondir, const char *id)
 	const char *dir = *commondir ? commondir : ".";
 	const char *endpoint;
 	struct amalgm_hold *h;
-	enum amalgm_ask asked = ASK_NOBODY;
-	uint64_t end;
-	int lock, ret = 0;
+	enum amalgm_ask asked;
+	char *abs, *line;
+	int ret = 0;
 
 	if (runtime && *runtime)
 		return 0;	/* the runtime's own Git */
@@ -523,77 +429,55 @@ int amalgm_baton_take(const char *commondir, const char *id)
 	if (amalgm_dir_key(dir, &key)) {
 		strbuf_addf(&key, "?%s", dir);
 		if (!unsorted_string_list_lookup(&amalgm_held, key.buf)) {
-			warning_errno(_("amalgm: cannot lock the baton of '%s'; running uncovered"), dir);
+			warning_errno(_("amalgm: cannot identify '%s'; running without a turn"), dir);
 			amalgm_remember(key.buf);
 		}
 		goto out;
 	}
 	if (unsorted_string_list_lookup(&amalgm_held, key.buf))
-		goto out;	/* held, or decided, already */
+		goto out;	/* asked, or decided, already */
 	h = amalgm_remember(key.buf);
+	if (amalgm_listed(key.buf))
+		goto out;	/* a parent holds this project's turn */
 	if (!amalgm_valid_id(id)) {
-		warning(_("amalgm: '%s' has a bad extensions.amalgm; running uncovered"), dir);
+		warning(_("amalgm: '%s' has a bad extensions.amalgm; running without a turn"), dir);
 		goto out;
 	}
-	end = getnanotime() + 1000000ull * git_env_ulong("AMALGM_BATON_WAIT_MS", 60000);
-
-	if (amalgm_listed(key.buf)) {
-		/* a parent holds the baton: `lock` only, so we never wait on it */
-		lock = amalgm_lock(dir, 1, end);
-		if (lock >= 0)
-			h->lock = lock;
-		ret = 1;
-		goto out;
-	}
-
 	endpoint = amalgm_get_endpoint();
-	if (endpoint) {
-		char *abs = absolute_pathdup(dir);
-
-		if (strchr(abs, '\n')) {
-			warning(_("amalgm: cannot name '%s' to the runtime; taking the baton by its lock only"),
-				dir);
-		} else {
-			char *line = xstrfmt("amalgm 1 %s %s %s\n", id, amalgm_cmd, abs);
-
-			asked = amalgm_ask(endpoint, line, end, &h->conn, &why);
-			free(line);
-			ret = 1;
-		}
+	if (!endpoint)
+		goto out;	/* no runtime on this computer */
+	abs = absolute_pathdup(dir);
+	if (strchr(abs, '\n')) {
+		warning(_("amalgm: cannot name '%s' to the runtime; running without a turn"), dir);
 		free(abs);
+		goto out;
 	}
+	line = xstrfmt("amalgm 1 %s %s %s\n", id, amalgm_cmd, abs);
+	free(abs);
+	asked = amalgm_ask(endpoint, line,
+			   1000000ull * git_env_ulong("AMALGM_BATON_WAIT_MS", 60000),
+			   &h->conn, &why);
+	free(line);
+	ret = 1;
 	switch (asked) {
 	case ASK_GO:
+		amalgm_list(key.buf);
+		break;
 	case ASK_NOBODY:
 	case ASK_CLOSED:
 		break;
 	case ASK_DENIED:
-		warning(_("amalgm: not allowed to reach the runtime at '%s' (%s); taking the baton by its lock only"),
+		warning(_("amalgm: not allowed to ask the runtime at '%s' (%s); running without a turn"),
 			endpoint, why.buf);
 		break;
 	case ASK_FAILED:
-		warning(_("amalgm: cannot ask the runtime at '%s' (%s); taking the baton by its lock only"),
+		warning(_("amalgm: cannot ask the runtime at '%s' (%s); running without a turn"),
 			endpoint, why.buf);
 		break;
 	case ASK_LATE:
-		warning(_("amalgm: no answer for the baton of '%s'; running anyway"), dir);
-		goto out;
+		warning(_("amalgm: no answer from the runtime for '%s'; running without a turn"), dir);
+		break;
 	}
-
-	lock = amalgm_lock(dir, asked == ASK_GO, end);
-	if (lock == -2) {
-		/* uncovered: let go, and never tell a child its parent holds it */
-		amalgm_conn_close(h->conn);
-		h->conn = NO_CONN;
-		ret = 1;
-		goto out;
-	}
-	if (lock >= 0) {
-		h->lock = lock;
-		ret = 1;
-	}
-	if (h->lock >= 0 || h->conn != NO_CONN)
-		amalgm_list(key.buf);
 out:
 	strbuf_release(&key);
 	strbuf_release(&why);
@@ -602,13 +486,10 @@ out:
 
 void amalgm_baton_release(void)
 {
-	/* the keys stay, so this process never takes a baton again */
+	/* the keys stay, so this process never asks again */
 	for (size_t i = 0; i < amalgm_held.nr; i++) {
 		struct amalgm_hold *h = amalgm_held.items[i].util;
 
-		if (h->lock >= 0)
-			close(h->lock);
-		h->lock = -1;
 		amalgm_conn_close(h->conn);
 		h->conn = NO_CONN;
 	}

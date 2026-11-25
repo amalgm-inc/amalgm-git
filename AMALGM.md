@@ -1,4 +1,4 @@
-# The Amalgm baton: the contract between our Git and the runtime
+# The Amalgm turn: the contract between our Git and the runtime
 
 Amalgm keeps one Git repository the same on several computers. On each
 computer the Amalgm runtime sometimes writes into a repository's Git
@@ -7,11 +7,15 @@ writes, no Git command on that computer may read or write the same
 repository, or the command would see half of the change. And before a Git
 command starts, the runtime may want to know which command it is.
 
-The baton is how they take turns. This file is the whole contract.
-`amalgm-baton.c` is our Git's side; the runtime's side lives in the Amalgm
-runtime. This file states what our Git promises and what it expects. It
-states no policy: which commands read or write, and when the runtime says
-go, belong to the runtime.
+Our Git asks the runtime for a **turn** before it uses a covered
+repository, and keeps that turn until it exits. This file is the whole
+contract. `amalgm-baton.c` is our Git's side; the runtime's side lives in
+the Amalgm runtime. This file states what our Git promises and what it
+expects. It states no policy: which commands read or write, and when the
+runtime says go, belong to the runtime.
+
+There are no lock files, no turn files and no polling. The turn is one
+connection.
 
 ## 1. A covered repository
 
@@ -26,20 +30,14 @@ worktree; the directory itself for a bare repository) carries the tag:
 	amalgm = <id>
 ```
 
-`<id>` is the repository's Amalgm identity: one token of 1 to 64 printable
-characters with no space (the runtime uses a UUID). Our Git reads it and
-sends it; it never interprets it.
+`<id>` is one token of 1 to 64 printable characters with no space. Our Git
+sends it in its ask and never interprets it; the runtime may ignore it and
+tell repositories apart by their common directory.
 
-| Mark | What it does |
-| --- | --- |
-| `extensions.amalgm = <id>` with version 1 | Our Git asks the runtime before it uses the repository (section 3). Every other Git refuses the repository ("unknown repository extension"), so no stock Git or libgit2 can write while the runtime is mid-change. |
-| `<commondir>/.amalgm/baton/lock` and `gate` | Our Git also takes turns through these two files, so a Git that may not reach the runtime (inside an agent's sandbox, section 5) still never runs while the runtime writes. |
-
-A repository without the tag is not covered: our Git asks nothing and locks
-nothing, whatever files are there.
-
-`.amalgm/` is a local-only folder: it never travels between computers, and
-Git never reads it as repository state.
+Every other Git refuses a covered repository ("unknown repository
+extension"), and so do libgit2, go-git and dulwich, so none of them can
+write while the runtime is mid-change. A repository without the tag is not
+covered: our Git asks nothing.
 
 ## 2. Where the runtime listens
 
@@ -54,9 +52,10 @@ file `git config --system` edits; `GIT_CONFIG_SYSTEM` names another file):
 - macOS and Linux: the path of a Unix stream socket.
 - Windows: the name of a named pipe, `\\.\pipe\<name>`.
 
-Setup writes it when it installs our Git. A setting in a repository's,
-user's or global configuration is ignored, so a repository cannot point our
-Git at another listener.
+Our builds are relocatable, so the system configuration is
+`<install>/etc/gitconfig`, inside our Git's own folder, on all three
+systems. A setting in a repository's, user's or global configuration is
+ignored, so a repository cannot point our Git at another listener.
 
 ## 3. What our Git does
 
@@ -65,15 +64,15 @@ submodule, a worktree, `-C`, `GIT_DIR`), it reads the repository's format
 and then, before it reads anything else of the repository:
 
 1. **Runtime's own Git?** If `AMALGM_BATON_RUNTIME` is set to anything,
-   take nothing and go on.
-2. **Already held?** The repository's key is `dev:ino` of the common Git
+   ask nothing and go on.
+2. **Already asked?** The repository's key is `dev:ino` of the common Git
    directory (volume serial and file index on Windows). If this process
-   already holds that key (the same repository reached by another path),
-   go on.
+   already asked for that key (the same repository reached by another
+   path), go on.
 3. **A child of a holder?** If the key is listed in `AMALGM_BATON`, a parent
    process (the Git that ran this hook, alias or `rebase` step) holds the
-   baton. Take `lock` shared (step 5) and go on; do not ask and do not
-   take `gate`.
+   turn for this repository. Go on without asking. A child that reaches a
+   different covered repository asks for it.
 4. **Ask.** Connect to the endpoint and write one line:
 
    ```
@@ -87,77 +86,71 @@ and then, before it reads anything else of the repository:
      linked with Git's library).
    - `<commondir>`: the absolute path of the common Git directory as this
      Git sees it, last, so it may hold spaces. A path with a newline is
-     not asked; Git warns and goes on to step 5.
+     not asked; Git warns and goes on without a turn.
 
-   Then read one byte. **Any byte means go.** Git writes nothing more and
-   reads nothing more, and it keeps the connection open until the process
-   ends. The runtime learns that the command ended when the connection
-   closes, however it ends: exit, crash, `kill -9`. The connection is never
-   inherited by a child process.
+   Then read bytes:
+
+   - **`w`** means still waiting. It restarts the deadline. On the first
+     `w`, Git prints one line on standard error:
+     `amalgm: waiting for this project's turn`.
+   - **`g`, or any other byte,** means go.
+
+   After go, Git writes nothing more and reads nothing more, and it keeps
+   the connection open until the process ends. The runtime learns that the
+   command ended when the connection closes, however it ends: exit, crash,
+   `kill -9`. The connection is never inherited by a child process.
 
    How the ask can end:
 
    | What happens | Meaning | Git does |
    | --- | --- | --- |
-   | A byte arrives | go | step 5 without `gate` |
-   | No endpoint is set | no runtime on this computer | step 5 |
-   | No such socket or pipe; the socket refuses (`ENOENT`, `ECONNREFUSED`, `ERROR_FILE_NOT_FOUND`) | nobody listening | step 5 |
-   | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | one warning (section 6), then step 5 |
-   | The runtime closes without a byte | the runtime let this Git go without a turn | step 5 |
-   | No byte by the deadline | the runtime is stuck | warning; run uncovered (step 7) |
+   | `g` or any byte but `w` | go | holds the turn; step 5 |
+   | No endpoint is set | no runtime on this computer | goes on, silently |
+   | No such socket or pipe; the socket refuses (`ENOENT`, `ECONNREFUSED`, `ERROR_FILE_NOT_FOUND`) | nobody listening | goes on, silently |
+   | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | one warning (section 6); runs without a turn |
+   | The runtime closes without a byte | the runtime let this Git go without a turn | goes on, silently |
+   | No byte by the deadline | the runtime is stuck | one warning; runs without a turn |
 
    A busy Windows pipe (`ERROR_PIPE_BUSY`) is waited for within the
    deadline.
-5. **Lock.** If `<commondir>/.amalgm/baton/` exists: unless this Git was
-   told go or is a child, take `gate` shared; take `lock` shared; let go of
-   `gate`. Never block: try, and sleep 1, 2, 4, 4, 4… milliseconds while
-   either is held exclusive.
-6. **Tell the children.** Add the key to `AMALGM_BATON`, so every process
-   this Git starts takes `lock` only (step 3).
-7. **The deadline.** Steps 4 and 5 share one deadline,
-   `AMALGM_BATON_WAIT_MS` milliseconds (default 60000). When it passes, Git
-   warns, closes its connection, lets go of what it took, does not list the
-   key in `AMALGM_BATON`, and runs uncovered.
-8. **Read the format again.** Once it holds the baton, Git reads the
-   repository's format a second time, so a change the runtime made while
-   Git waited is seen.
+5. **Tell the children.** Only after go: add the key to `AMALGM_BATON`, so
+   every process this Git starts goes on for this repository without
+   asking (step 3). A Git that runs without a turn lists nothing, so its
+   children ask for themselves.
+6. **The deadline.** `AMALGM_BATON_WAIT_MS` milliseconds (default 60000),
+   from the ask and again from each `w`.
+7. **Read the format again.** Once it asked, Git reads the repository's
+   format a second time, so a change the runtime made while Git waited is
+   seen.
 
-The baton (the open connection and `lock`) is kept until the process
-exits. The operating system closes the connection and lets go of every
-lock when a process ends, however it ends.
-
-Two places let go early, because the process stays alive with no more work
-on the repository:
+Two places close the connection early, because the process stays alive
+with no more work on the repository:
 
 - **The pager.** When Git has written all its output and only waits for
   `less` to be closed (`wait_for_pager_atexit`).
 - **The fsmonitor daemon.** It watches the repository for hours and never
   writes it, so it lets go at start.
 
-Letting go closes the connection and lets go of `lock`. A process that let
-go never takes the baton again.
-
-### Locks
-
-Locks are `flock()` on macOS and Linux, and `LockFileEx()` on one byte at
-offset 4 GiB on Windows. Our Git opens `lock` and `gate` read-only and never
-creates, writes or removes them, so a Git under a read-only `.git` (a
-sandbox) can still take them.
+A process that closed its turn never asks again.
 
 ### Environment variables
 
 | Variable | Set by | Meaning |
 | --- | --- | --- |
-| `AMALGM_BATON` | our Git, for its children | Newline-separated keys of the batons this process tree holds. Never set it by hand. Listed only after a successful take. |
-| `AMALGM_BATON_RUNTIME` | the runtime, for the Git commands it runs itself | Any non-empty value: this Git asks nothing and takes nothing. |
-| `AMALGM_BATON_WAIT_MS` | anyone (tests) | The deadline of step 7. |
+| `AMALGM_BATON` | our Git, for its children | Newline-separated keys of the repositories this process tree holds the turn for. Listed only after go. Never set it by hand. |
+| `AMALGM_BATON_RUNTIME` | the runtime, for the Git commands it runs itself | Any non-empty value: this Git asks nothing. |
+| `AMALGM_BATON_WAIT_MS` | anyone (tests) | The deadline of step 6. |
 
 ## 4. What the runtime does
 
-### Listen: `git amalgm-runtime`
+The runtime may listen on the endpoint itself and speak section 3's wire,
+or run our helper.
 
-The runtime is plain Node, which cannot lock a file the way Git does and
-cannot set who may open a Windows pipe. So our Git ships one helper for it:
+### The helper: `git amalgm-runtime`
+
+Node cannot set who may open a Windows named pipe, and a pipe with the
+default security cannot be opened by a Git inside an agent's sandbox
+(section 5). So our Git ships one helper:
 
 ```
 AMALGM_BATON_RUNTIME=1 git amalgm-runtime <endpoint>
@@ -165,9 +158,10 @@ AMALGM_BATON_RUNTIME=1 git amalgm-runtime <endpoint>
 
 One per computer. It listens on `<endpoint>` (a Unix socket made with mode
 0600, or a named pipe that the user, sandboxed processes of the user and
-app containers may open), and speaks to the runtime in lines on its
-standard input and output. Every line is words separated by one space; a
-path is always last. A line ends with LF; the helper also takes CRLF.
+app containers may open; remote clients are refused), and speaks to the
+runtime in lines on its standard input and output. Every line is words
+separated by one space; a path is always last. A line ends with LF; the
+helper also takes CRLF.
 
 From the helper:
 
@@ -176,30 +170,18 @@ From the helper:
 | `ready` | listening |
 | `ask <n> <id> <command> <commondir>` | Git number `<n>` asked (section 3, step 4) |
 | `exit <n>` | Git `<n>` closed its connection: it ended or let go |
-| `held <commondir>` | the runtime now holds `gate` and `lock` exclusive |
-| `released <commondir>` | the runtime holds neither, or a pending `hold` was cancelled |
-| `error <words>` | a line the helper could not act on |
+| `error <words>` | a line the helper could not act on, or the endpoint is in use |
 
 To the helper:
 
 | Line | Meaning |
 | --- | --- |
-| `go <n>` | send Git `<n>` its byte |
-| `hold <commondir>` | take `gate` exclusive, then wait for `lock` exclusive; answer `held` |
-| `release <commondir>` | let go of `lock` and `gate`, or cancel a pending `hold`; answer `released` |
+| `go <n>` | send Git `<n>` the byte `g` |
+| `wait <n>` | send Git `<n>` the byte `w` |
 
-The helper waits for nothing on its own: with no `hold` pending it costs
-nothing. When its standard input closes, it lets go of everything and
-exits; the runtime's death therefore lets go of every baton.
-
-### Cover a repository
-
-1. Make `<commondir>/.amalgm/baton/` with empty `gate` and `lock`.
-2. With its own Git, set `core.repositoryformatversion = 1` and
-   `extensions.amalgm = <id>`.
-
-Uncover in the other order: take the tag off, then remove
-`<commondir>/.amalgm/`.
+The helper decides nothing and waits for nothing on its own. When its
+standard input closes it exits, and every Git that was waiting goes on
+(end of stream).
 
 ### Write
 
@@ -210,75 +192,75 @@ writes under it. A write therefore goes in two rounds:
    has an `exit`, keep answering new asks `go`: a commit with its editor
    open may stay for minutes, and holding back a `git status` meanwhile
    would not let the write start any sooner.
-2. Then hold back the `go` of every new ask for this repository, and wait
-   for the `exit` of every Git let go since step 1.
-3. `hold <commondir>`, which also waits for any Git that could not ask.
-4. Write; `release`; then answer the asks it held back.
+2. Then hold back every new ask for this repository (answer `w` now and
+   then, so it does not reach its deadline), and wait for the `exit` of
+   every Git let go since step 1.
+3. Write; then answer the asks it held back.
 
 Step 2 waits only for Gits that started after step 1, so a stream of short
-Gits never keeps a write out. Measured on Mac, Linux and Windows
-(`handoffs/git-baton-20261124`, holes H1): a write behind a commit whose
-editor stayed open 3 s held 1 ms after the commit ended, statuses run in the
-meantime took 3 to 6 ms, and a write under four loops of back-to-back Gits
-held within 4 ms.
+Gits never keeps a write out.
 
 ### Copies
 
 A copy of a Git directory (`cp -R`, unzip, a Docker build context) carries
-the same tag. The runtime tells it apart: `<commondir>` in an ask is a
-directory whose `dev:ino` is not the one it recorded for `<id>`. What to
-answer a copy is the runtime's choice. A copy's `lock` is a file the
-runtime never holds, so a copy's Gits never wait on it.
+the same tag. The runtime tells it apart by `<commondir>`, a directory it
+did not record. What to answer a copy is the runtime's choice.
 
-### Two batons
+### Two repositories
 
-One Git process may hold several batons at once: a superproject and its
+One Git process may hold several turns at once: a superproject and its
 submodules, or several repositories named with `-C`. To make a deadlock
 impossible:
 
-> **The runtime holds at most one baton at a time, never waits for another
-> baton while it holds one, and never holds back an ask for one repository
-> until a Git that holds another one ends.**
+> **The runtime writes one repository at a time, and never holds back an
+> ask for one repository until a Git that holds another one ends.**
 
-Our Git's deadline (section 3, step 7) breaks any cycle the runtime's own
-waits might make.
+Our Git's deadline breaks any cycle the runtime's own waits might make.
 
 ## 5. Sandboxes
 
 Agents often run Git inside a sandbox. What such a Git can reach, measured
 on 2026-11-24 (`handoffs/git-baton-20261124`, sandbox probes):
 
-| Sandbox | Ask the runtime | Take `lock` shared on a read-only `.git` |
-| --- | --- | --- |
-| Codex, macOS (Seatbelt), default | not allowed | yes |
-| Codex, Linux (bwrap and Landlock), default | not allowed | yes |
-| Codex, Windows (restricted token), default pipe | not allowed | yes |
-| Codex, Windows, pipe opened to sandboxed processes by the helper | yes | yes |
-| Codex, any system, network access on | yes | yes |
-| Claude Code sandbox, macOS and Linux, default | not allowed | yes |
-| Claude Code sandbox with the endpoint in `allowUnixSockets` | yes | yes |
-| bwrap with `.git` read-only, Landlock with no socket rule | yes | yes |
+| Sandbox | Ask the runtime |
+| --- | --- |
+| Codex, macOS (Seatbelt), default | not allowed |
+| Codex, Linux (bwrap and Landlock), default | not allowed |
+| Codex, Windows (restricted token), pipe with the default security | not allowed |
+| Codex, Windows, the helper's pipe | yes |
+| Codex, any system, network access on | yes |
+| Claude Code sandbox, macOS and Linux, default | not allowed |
+| Claude Code sandbox with the endpoint in `allowUnixSockets` | yes |
+| bwrap with `.git` read-only, Landlock with no socket rule | yes |
 
-A Git that is not allowed to ask still never runs while the runtime writes
-(the locks), but the runtime does not learn its command, and it warns once.
-Setup should let agents ask: add the endpoint to each agent's sandbox
-allowance. The helper opens the Windows pipe to sandboxed processes itself.
+A Git that is not allowed to ask runs without a turn and says so once. To
+cover agents, add the endpoint to each agent's sandbox allowance; on
+Windows, serve the endpoint with the helper.
 
 ## 6. Warnings
 
-Our Git never fails a command because of the baton. When something is wrong
-it says so once, on standard error, and goes on:
+Our Git never fails a command because of the turn. When something is wrong
+it says so once, on standard error, and goes on without a turn:
 
 | Situation | Warning |
 | --- | --- |
-| Not allowed to reach the runtime | `amalgm: not allowed to reach the runtime at '<endpoint>' (<reason>); taking the baton by its lock only` |
-| The ask failed some other way | `amalgm: cannot ask the runtime at '<endpoint>' (<reason>); taking the baton by its lock only` |
-| `<commondir>` holds a newline | `amalgm: cannot name '<dir>' to the runtime; taking the baton by its lock only` |
-| The tag is not a valid id | `amalgm: '<dir>' has a bad extensions.amalgm; running uncovered` |
-| `lock` or `gate` cannot be opened, or the disk cannot lock | `amalgm: cannot lock the baton of '<dir>' (<reason>); running uncovered` |
-| The deadline passed | `amalgm: no answer for the baton of '<dir>'; running anyway` |
+| Not allowed to ask | `amalgm: not allowed to ask the runtime at '<endpoint>' (<reason>); running without a turn` |
+| The ask failed some other way | `amalgm: cannot ask the runtime at '<endpoint>' (<reason>); running without a turn` |
+| The deadline passed | `amalgm: no answer from the runtime for '<dir>'; running without a turn` |
+| `<commondir>` holds a newline | `amalgm: cannot name '<dir>' to the runtime; running without a turn` |
+| The tag is not a valid id | `amalgm: '<dir>' has a bad extensions.amalgm; running without a turn` |
+| The common directory cannot be identified | `amalgm: cannot identify '<dir>'; running without a turn` |
 
-## 7. Taking the tag off by hand
+And one line that is not a warning, on the first `w`:
+`amalgm: waiting for this project's turn`.
+
+## 7. Telling our Git apart
+
+`git version` prints `git version <base>.amalgm.<n>`, for example
+`git version 2.56.1.vfs.0.1.amalgm.2`. `.amalgm.` in that line means the
+Git is ours.
+
+## 8. Taking the tag off by hand
 
 On a computer with only stock Git, stock Git refuses a tagged repository.
 Stock Git can take the tag off itself, because `git config -f <file>` edits
@@ -287,11 +269,12 @@ a file without opening the repository:
 ```
 git config -f .git/config --unset extensions.amalgm
 git config -f .git/config core.repositoryformatversion 0
-rm -rf .git/.amalgm
 ```
 
-## 8. What the baton does not cover
+## 9. What the turn does not cover
 
+- A Git that may not ask (section 5) or gets no answer by the deadline runs
+  without a turn.
 - Programs that read `.git` without our Git: libgit2 (Xcode's source
   control, Cargo, older GitKraken), JGit (Eclipse), go-git, dulwich,
   isomorphic-git. The tag keeps out those that check extensions (libgit2,

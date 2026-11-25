@@ -6,12 +6,13 @@
  * Windows) and speaks lines with the runtime on standard input and output:
  *
  *   to the runtime:   ready | ask <n> <id> <command> <commondir> | exit <n>
- *                     | held <commondir> | released <commondir> | error <words>
- *   from the runtime: go <n> | hold <commondir> | release <commondir>
+ *                     | error <words>
+ *   from the runtime: go <n> | wait <n>
  *
- * It decides nothing: it relays asks, sends the byte it is told to send,
- * and takes a repository's `gate` and `lock` exclusive when told to hold.
- * When standard input closes it lets go of everything and exits.
+ * It decides nothing: it relays asks and sends the byte it is told to
+ * send, `g` for go and `w` for still waiting. On Windows its pipe lets a
+ * sandboxed Git of the same user ask, which a pipe with the default
+ * security does not. When standard input closes it exits.
  */
 #include "builtin.h"
 #include "gettext.h"
@@ -21,31 +22,13 @@
 #ifdef GIT_WINDOWS_NATIVE
 #include <sddl.h>
 #else
-#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <poll.h>
 #endif
 
-#ifdef GIT_WINDOWS_NATIVE
-#define UNUSED_ON_UNIX
-#else
-#define UNUSED_ON_UNIX UNUSED
-#endif
-
-#define BATON_DIR "/.amalgm/baton"
 #define MAX_ASK 4400	/* "amalgm 1 " + id + command + a path */
 
-struct hold {
-	char *dir;
-	int gate, lock;
-	int gated, held, cancel;
-	int nap;
-	uint64_t next;	/* Unix: when to try again */
-	struct hold *link;
-};
-
-static struct hold *holds;
 static unsigned long asks;
 
 #ifdef GIT_WINDOWS_NATIVE
@@ -70,174 +53,6 @@ static void say(const char *fmt, ...)
 	fflush(stdout);
 }
 
-/* exclusive, never blocking: 1 got, 0 busy, -1 error */
-static int try_ex(int fd)
-{
-#ifdef GIT_WINDOWS_NATIVE
-	OVERLAPPED o = { .OffsetHigh = 1 };
-
-	if (LockFileEx((HANDLE)_get_osfhandle(fd),
-		       LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &o))
-		return 1;
-	return GetLastError() == ERROR_LOCK_VIOLATION ||
-		GetLastError() == ERROR_IO_PENDING ? 0 : -1;
-#else
-	if (!flock(fd, LOCK_EX | LOCK_NB))
-		return 1;
-	return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR ? 0 : -1;
-#endif
-}
-
-static void unlock_close(int fd, int locked UNUSED_ON_UNIX)
-{
-	if (fd < 0)
-		return;
-#ifdef GIT_WINDOWS_NATIVE
-	if (locked) {
-		OVERLAPPED o = { .OffsetHigh = 1 };
-
-		UnlockFileEx((HANDLE)_get_osfhandle(fd), 0, 1, 0, &o);
-	}
-#endif
-	close(fd);
-}
-
-static void hold_free(struct hold *h)
-{
-	unlock_close(h->lock, h->held);
-	unlock_close(h->gate, h->gated);
-	free(h->dir);
-	free(h);
-}
-
-static struct hold **hold_find(const char *dir)
-{
-	struct hold **p;
-
-	for (p = &holds; *p; p = &(*p)->link)
-		if (!strcmp((*p)->dir, dir))
-			break;
-	return p;
-}
-
-/* one try at `gate`, then `lock`; called with LOCK() held. 1 when done */
-static int hold_step(struct hold *h)
-{
-	int t;
-
-	if (!h->gated) {
-		t = try_ex(h->gate);
-		if (t < 0)
-			goto fail;
-		h->gated = t;
-	}
-	if (h->gated) {
-		t = try_ex(h->lock);
-		if (t < 0)
-			goto fail;
-		if (t) {
-			h->held = 1;
-			say("held %s", h->dir);
-			return 1;
-		}
-	}
-	if (h->nap < 8)
-		h->nap = h->nap ? h->nap * 2 : 1;
-	h->next = getnanotime() + 1000000ull * h->nap;
-	return 0;
-fail:
-	say("error hold %s", h->dir);
-	*hold_find(h->dir) = h->link;
-	hold_free(h);
-	return 1;
-}
-
-#ifdef GIT_WINDOWS_NATIVE
-static DWORD WINAPI hold_thread(void *data)
-{
-	struct hold *h = data;
-
-	for (;;) {
-		int done;
-
-		LOCK();
-		if (h->cancel) {
-			hold_free(h);
-			UNLOCK();
-			return 0;
-		}
-		done = hold_step(h);
-		UNLOCK();
-		if (done)
-			return 0;
-		Sleep(h->nap);
-	}
-}
-#endif
-
-static int open_baton(const char *dir, const char *name)
-{
-	char *p = xstrfmt("%s" BATON_DIR "/%s", dir, name);
-	int fd = open(p, O_RDONLY | O_CLOEXEC);
-
-	free(p);
-	return fd;
-}
-
-static void hold(const char *dir)
-{
-	struct hold *h;
-
-	if (*hold_find(dir)) {
-		say("error hold %s", dir);
-		return;
-	}
-	CALLOC_ARRAY(h, 1);
-	h->dir = xstrdup(dir);
-	h->gate = open_baton(dir, "gate");
-	h->lock = open_baton(dir, "lock");
-	if (h->gate < 0 || h->lock < 0) {
-		say("error hold %s", dir);
-		hold_free(h);
-		return;
-	}
-	h->link = holds;
-	holds = h;
-	if (hold_step(h))
-		return;
-#ifdef GIT_WINDOWS_NATIVE
-	{
-		HANDLE t = CreateThread(NULL, 64 * 1024, hold_thread, h, 0, NULL);
-
-		if (!t) {
-			say("error hold %s", dir);
-			holds = h->link;
-			hold_free(h);
-			return;
-		}
-		CloseHandle(t);
-	}
-#endif
-}
-
-static void release(const char *dir)
-{
-	struct hold **p = hold_find(dir), *h = *p;
-
-	if (h) {
-		*p = h->link;
-#ifdef GIT_WINDOWS_NATIVE
-		if (!h->held) {
-			h->cancel = 1;	/* its thread frees it */
-			h = NULL;
-		}
-#endif
-		if (h)
-			hold_free(h);
-	}
-	say("released %s", dir);
-}
-
 /* "amalgm 1 <id> <command> <commondir>" -> the words of an ask line */
 static int parse_ask(const char *line, struct strbuf *words)
 {
@@ -255,31 +70,34 @@ static int parse_ask(const char *line, struct strbuf *words)
 	return 0;
 }
 
-static void send_go(unsigned long n);
+static void send_byte(unsigned long n, char b);
 /* one line from the runtime; a CRLF line ending is the same line (a Windows runtime may write one) */
 static void runtime_line(char *line)
 {
 	const char *arg;
 	char *end;
 	size_t len = strlen(line);
-	unsigned long n;
+	unsigned long n = 0;
+	char b = 0;
 
 	if (len && line[len - 1] == '\r')
 		line[len - 1] = '\0';
-	if (skip_prefix(line, "go ", &arg)) {
+	if (skip_prefix(line, "go ", &arg))
+		b = 'g';
+	else if (skip_prefix(line, "wait ", &arg))
+		b = 'w';
+	else
+		arg = NULL;
+	if (arg) {
 		errno = 0;
 		n = strtoul(arg, &end, 10);
 		if (errno || end == arg || *end)
-			say("error %s", line);
-		else
-			send_go(n);
-	} else if (skip_prefix(line, "hold ", &arg) && *arg) {
-		hold(arg);
-	} else if (skip_prefix(line, "release ", &arg) && *arg) {
-		release(arg);
-	} else {
-		say("error %s", line);
+			arg = NULL;
 	}
+	if (arg)
+		send_byte(n, b);
+	else
+		say("error %s", line);
 }
 
 #ifdef GIT_WINDOWS_NATIVE
@@ -310,11 +128,11 @@ static int pipe_io(HANDLE h, int writing, void *buf, DWORD len)
 	return ok ? (int)n : -1;
 }
 
-static void send_go(unsigned long n)
+static void send_byte(unsigned long n, char b)
 {
 	for (struct conn *c = conns; c; c = c->link)
 		if (c->n == n) {
-			pipe_io(c->h, 1, "g", 1);
+			pipe_io(c->h, 1, &b, 1);
 			return;
 		}
 }
@@ -492,7 +310,7 @@ static int serve(const char *endpoint)
 		runtime_line(line.buf);
 		UNLOCK();
 	}
-	exit(0);	/* lets go of every lock and closes every pipe */
+	exit(0);	/* closes every pipe */
 }
 
 #else
@@ -506,14 +324,14 @@ struct conn {
 static struct conn **conns;
 static size_t conns_nr, conns_alloc;
 
-static void send_go(unsigned long n)
+static void send_byte(unsigned long n, char b)
 {
 	for (size_t i = 0; i < conns_nr; i++)
 		if (conns[i]->n == n) {
 #ifdef MSG_NOSIGNAL
-			send(conns[i]->fd, "g", 1, MSG_NOSIGNAL);
+			send(conns[i]->fd, &b, 1, MSG_NOSIGNAL);
 #else
-			send(conns[i]->fd, "g", 1, 0);
+			send(conns[i]->fd, &b, 1, 0);
 #endif
 			return;
 		}
@@ -614,16 +432,8 @@ static int serve(const char *endpoint)
 	signal(SIGPIPE, SIG_IGN);
 	say("ready");
 	for (;;) {
-		int timeout = -1, n;
-		uint64_t now = getnanotime();
+		int n;
 
-		for (struct hold *h = holds; h; h = h->link)
-			if (!h->held) {
-				int ms = h->next > now ? (int)((h->next - now) / 1000000) + 1 : 0;
-
-				if (timeout < 0 || ms < timeout)
-					timeout = ms;
-			}
 		ALLOC_GROW(p, conns_nr + 2, p_alloc);
 		p[0].fd = 0;
 		p[0].events = POLLIN;
@@ -633,7 +443,7 @@ static int serve(const char *endpoint)
 			p[i + 2].fd = conns[i]->fd;
 			p[i + 2].events = POLLIN;
 		}
-		n = poll(p, conns_nr + 2, timeout);
+		n = poll(p, conns_nr + 2, -1);
 		if (n < 0 && errno != EINTR)
 			die_errno("poll");
 		if (n > 0) {
@@ -662,7 +472,7 @@ static int serve(const char *endpoint)
 
 				if (!r || (r < 0 && errno != EINTR && errno != EAGAIN)) {
 					unlink(endpoint);
-					exit(0);	/* lets go of every lock */
+					exit(0);
 				}
 				if (r > 0)
 					strbuf_add(&in, buf, r);
@@ -672,12 +482,6 @@ static int serve(const char *endpoint)
 					strbuf_remove(&in, 0, nl - in.buf + 1);
 				}
 			}
-		}
-		now = getnanotime();
-		for (struct hold *h = holds, *next; h; h = next) {
-			next = h->link;
-			if (!h->held && h->next <= now)
-				hold_step(h);
 		}
 	}
 }
