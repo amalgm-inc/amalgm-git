@@ -19,7 +19,7 @@ void amalgm_baton_command(const char *name);
 int amalgm_baton_take(const char *commondir, const char *id);
 
 /*
- * Close every turn this process holds, for good (pager, fsmonitor), and
+ * Close every turn this process holds, for good (the fsmonitor daemon), and
  * stop telling its children that it holds them.
  */
 void amalgm_baton_release(void);

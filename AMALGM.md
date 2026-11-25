@@ -90,7 +90,10 @@ and then, before it reads anything else of the repository:
    - `<id>`: the tag's value.
    - `<command>`: the name of the Git command this process runs, as Git
      knows it (`status`, `commit`, `upload-pack`, `fsmonitor--daemon`),
-     after aliases. `alias` for a `!` alias, which runs a shell command.
+     after aliases. `alias` for a `!` alias, which runs a shell command. The
+   command's own name for a dashed command Git starts as a child
+   (`submodule`, `lfs`): Git finds the repository it runs in, asks for it
+   before the child starts, and holds the turn until the child ends.
      `-` when the process is not a Git command (a program linked with Git's
      library).
    - `<commondir>`: the absolute path of the common Git directory as this
@@ -136,16 +139,10 @@ and then, before it reads anything else of the repository:
    format a second time, so a change the runtime made while Git waited is
    seen.
 
-Two places close the connection early, because the process stays alive
-with no more work on the repository:
-
-- **The pager.** When Git has written all its output and only waits for
-  `less` to be closed (`wait_for_pager_atexit`).
-- **The fsmonitor daemon.** It watches the repository for hours and never
-  writes it, so it lets go at start.
-
-Letting go also takes this process's lines out of `AMALGM_BATON`, and a
-process that let go never asks again.
+One place closes the connection early: the fsmonitor daemon watches the
+repository for hours and never writes it, so it lets go at start. Letting go
+also takes its lines out of `AMALGM_BATON`, and it never asks again. A
+pager, like an editor, keeps the turn until it closes.
 
 A Git that detaches into the background (`git maintenance run --detach`,
 `gc --auto`) becomes a new process. If it held a turn, it keeps the same
@@ -286,7 +283,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.5`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.6`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the tag off by hand
@@ -309,8 +306,6 @@ git config -f .git/config core.repositoryformatversion 0
   isomorphic-git. The tag keeps out those that check extensions (libgit2,
   go-git, dulwich); JGit and isomorphic-git ignore it.
 - A stock Git that someone runs on a repository whose tag was taken off.
-- A Git that opens a repository, lets go in the pager, and then writes again
-  (no Git command does this).
 - A hook in another pid namespace (`bwrap --unshare-pid`) cannot see its
   holder, so it asks for itself. If the runtime holds that ask back until
   the holder ends, the hook waits out its deadline and runs without a
@@ -346,4 +341,6 @@ Two changes keep it whole without them:
 The Windows install has no `sh`. Git runs a hook, a `!` alias, an editor or
 a pager directly when its command line holds no shell metacharacter (space,
 quote, backslash, `$`, `|`, `;` and the like); one that needs a shell fails
-unless an `sh` is on `PATH`.
+unless an `sh` is on `PATH`. So do the commands Git itself writes in shell
+(`git submodule`, `git mergetool`, `git filter-branch`, and the rest of
+Git's `git-*.sh`).

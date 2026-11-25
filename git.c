@@ -898,6 +898,31 @@ static void handle_builtin(struct strvec *args)
 	}
 }
 
+/*
+ * A dashed command (git-submodule, git-lfs) runs as a child of this Git. It
+ * asks for the turn on the repository it runs in before it starts, as a
+ * builtin does, and holds it until it ends; a Git it runs on that
+ * repository skips. Finding the repository changes nothing here.
+ */
+static void amalgm_baton_dashed(const char *name)
+{
+	struct strbuf commondir = STRBUF_INIT, gitdir = STRBUF_INIT;
+	struct strbuf config = STRBUF_INIT;
+	struct repository_format format = REPOSITORY_FORMAT_INIT;
+
+	amalgm_baton_command(name);
+	if (!discover_git_directory(&commondir, &gitdir)) {
+		strbuf_addf(&config, "%s/config", commondir.buf);
+		read_repository_format(&format, config.buf);
+		if (format.version >= 1 && format.amalgm)
+			amalgm_baton_take(commondir.buf, format.amalgm);
+	}
+	clear_repository_format(&format);
+	strbuf_release(&config);
+	strbuf_release(&gitdir);
+	strbuf_release(&commondir);
+}
+
 static void execv_dashed_external(const char **argv)
 {
 	struct child_process cmd = CHILD_PROCESS_INIT;
@@ -924,6 +949,8 @@ static void execv_dashed_external(const char **argv)
 
 	if (run_pre_command_hook(the_repository, cmd.args.v))
 		die("pre-command hook aborted command");
+
+	amalgm_baton_dashed(argv[0]);
 
 	/*
 	 * If we fail because the command is not found, it is

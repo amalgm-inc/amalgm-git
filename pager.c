@@ -7,7 +7,6 @@
 #include "alias.h"
 #include "repository.h"
 #include "environment.h"
-#include "amalgm-baton.h"
 
 int pager_use_color = 1;
 
@@ -43,7 +42,6 @@ static void wait_for_pager_atexit(void)
 	if (old_fd1 == -1)
 		return;
 
-	amalgm_baton_release();	/* the output is written; the reader may linger */
 	finish_pager();
 }
 

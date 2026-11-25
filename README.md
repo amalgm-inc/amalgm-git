@@ -26,8 +26,10 @@ README is `README.microsoft-git.md`.
 - `amalgm-baton.c` and `amalgm-baton.h`: taking turns with the runtime.
 - Two calls in `setup.c` and `repository.c`: ask for the turn before a
   repository's `config` is read, and accept `extensions.amalgm`.
-- One call each in `pager.c` and `builtin/fsmonitor--daemon.c`: close the
-  turn when Git only waits for the pager to close, and in the file watcher.
+- One call in `git.c` before a dashed command (`git-submodule`, `git-lfs`)
+  starts: ask for the repository it runs in, as a builtin does.
+- One call in `builtin/fsmonitor--daemon.c`: the file watcher lets go of its
+  turn at start.
 - `builtin/amalgm-runtime.c`: `git amalgm-runtime`, a helper that listens
   where Git asks and relays asks and answers to the runtime as lines; on
   Windows its pipe lets a sandboxed Git ask, which Node cannot arrange. It is listed in `git.c`, `builtin.h`,
