@@ -6,8 +6,13 @@
  * covered repository. AMALGM.md is the contract; this is our Git's side.
  */
 
-/* The name of the Git command this process runs, sent when it asks. */
-void amalgm_baton_command(const char *name);
+/*
+ * The Git command this process runs: its name is sent when it asks, and its
+ * arguments say whether it only reads, which decides what a sandbox that
+ * keeps it from asking does (a write stops; a read runs). `argv[0]` is the
+ * command; `argv` may be NULL.
+ */
+void amalgm_baton_command(const char *name, int argc, const char **argv);
 
 /*
  * Ask the runtime for the turn on the covered repository whose common

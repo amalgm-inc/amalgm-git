@@ -663,7 +663,16 @@ static enum extension_result handle_extension(const char *var,
 
 		if (!value)
 			return config_error_nonbool(var);
-		format = hash_algo_by_name(value);
+		/* the Amalgm gate: a name only our Git knows, so every other tool refuses */
+		data->amalgm_gate = 1;
+		if (!strcmp(value, AMALGM_GATE_SHA1))
+			format = GIT_HASH_SHA1;
+		else if (!strcmp(value, AMALGM_GATE_SHA256))
+			format = GIT_HASH_SHA256;
+		else {
+			data->amalgm_gate = 0;
+			format = hash_algo_by_name(value);
+		}
 		if (format == GIT_HASH_UNKNOWN)
 			return error(_("invalid value for '%s': '%s'"),
 				     "extensions.objectformat", value);
@@ -904,7 +913,8 @@ void clear_repository_format(struct repository_format *format)
 int verify_repository_format(const struct repository_format *format,
 			     struct strbuf *err)
 {
-	if (GIT_REPO_VERSION_READ < format->version) {
+	if (GIT_REPO_VERSION_READ < format->version &&
+	    !(format->version == AMALGM_REPO_VERSION && format->amalgm)) {
 		strbuf_addf(err, _("Expected git repo version <= %d, found %d"),
 			    GIT_REPO_VERSION_READ, format->version);
 		return -1;
@@ -2514,6 +2524,19 @@ void initialize_repository_version(struct repository *repo,
 	struct strbuf repo_version = STRBUF_INIT;
 	int target_version = GIT_REPO_VERSION;
 	int default_submodule_path_config = 0;
+	int amalgm_gate = 0;
+	struct repository_format repo_fmt = REPOSITORY_FORMAT_INIT;
+
+	if (reinit) {
+		struct strbuf config = STRBUF_INIT;
+
+		repo_common_path_append(repo, &config, "config");
+		read_repository_format(&repo_fmt, config.buf);
+		strbuf_release(&config);
+		/* init run again keeps the Amalgm gate: its version and its object format */
+		amalgm_gate = repo_fmt.amalgm && repo_fmt.amalgm_gate &&
+			repo_fmt.version == AMALGM_REPO_VERSION;
+	}
 
 	/*
 	 * Note that we initialize the repository version to 1 when the ref
@@ -2527,7 +2550,9 @@ void initialize_repository_version(struct repository *repo,
 	    repo->ref_storage_payload)
 		target_version = GIT_REPO_VERSION_READ;
 
-	if (hash_algo != GIT_HASH_SHA1_LEGACY && hash_algo != GIT_HASH_UNKNOWN)
+	if (amalgm_gate)
+		; /* the gate's name already says the hash */
+	else if (hash_algo != GIT_HASH_SHA1_LEGACY && hash_algo != GIT_HASH_UNKNOWN)
 		repo_config_set(repo, "extensions.objectformat",
 				hash_algos[hash_algo].name);
 	else if (reinit)
@@ -2548,19 +2573,11 @@ void initialize_repository_version(struct repository *repo,
 		repo_config_set_gently(repo, "extensions.refstorage", NULL);
 	}
 
-	if (reinit) {
-		struct strbuf config = STRBUF_INIT;
-		struct repository_format repo_fmt = REPOSITORY_FORMAT_INIT;
-
-		repo_common_path_append(repo, &config, "config");
-		read_repository_format(&repo_fmt, config.buf);
-
-		if (repo_fmt.v1_only_extensions.nr)
-			target_version = GIT_REPO_VERSION_READ;
-
-		strbuf_release(&config);
-		clear_repository_format(&repo_fmt);
-	}
+	if (reinit && repo_fmt.v1_only_extensions.nr)
+		target_version = GIT_REPO_VERSION_READ;
+	if (amalgm_gate)
+		target_version = AMALGM_REPO_VERSION;
+	clear_repository_format(&repo_fmt);
 
 	repo_config_get_bool(repo, "init.defaultSubmodulePathConfig",
 			     &default_submodule_path_config);

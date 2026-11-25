@@ -396,7 +396,7 @@ static int handle_alias(struct strvec *args, struct string_list *expanded_aliase
 			int nongit_ok;
 
 			/* Aliases expect GIT_PREFIX, GIT_DIR etc to be set */
-			amalgm_baton_command("alias");	/* sent to the runtime when Git asks */
+			amalgm_baton_command("alias", 0, NULL);	/* sent to the runtime when Git asks */
 			setup_git_directory_gently(the_repository, &nongit_ok);
 
 			commit_pager_choice();
@@ -568,7 +568,7 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 	const char *prefix;
 	int run_setup = (p->option & (RUN_SETUP | RUN_SETUP_GENTLY));
 
-	amalgm_baton_command(p->cmd);	/* sent to the runtime when Git asks */
+	amalgm_baton_command(p->cmd, argc, argv);	/* sent to the runtime when Git asks */
 	help = argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help-all"));
 	if (help && (run_setup & RUN_SETUP))
 		/* demote to GENTLY to allow 'git cmd -h' outside repo */
@@ -930,8 +930,10 @@ static int amalgm_dashed_exists(const char *name)
 	return found;
 }
 
-static void amalgm_baton_dashed(const char *name)
+static void amalgm_baton_dashed(const char **argv)
 {
+	const char *name = argv[0];
+	int argc = 0;
 	struct strbuf commondir = STRBUF_INIT, gitdir = STRBUF_INIT;
 	struct strbuf config = STRBUF_INIT;
 	struct repository_format format = REPOSITORY_FORMAT_INIT;
@@ -939,7 +941,9 @@ static void amalgm_baton_dashed(const char *name)
 	/* No git-<name>: an alias of that name runs next and asks for itself. */
 	if (!amalgm_dashed_exists(name))
 		return;
-	amalgm_baton_command(name);
+	while (argv[argc])
+		argc++;
+	amalgm_baton_command(name, argc, argv);
 	if (!discover_git_directory(&commondir, &gitdir)) {
 		strbuf_addf(&config, "%s/config", commondir.buf);
 		read_repository_format(&format, config.buf);
@@ -979,7 +983,7 @@ static void execv_dashed_external(const char **argv)
 	if (run_pre_command_hook(the_repository, cmd.args.v))
 		die("pre-command hook aborted command");
 
-	amalgm_baton_dashed(argv[0]);
+	amalgm_baton_dashed(argv);
 
 	/*
 	 * If we fail because the command is not found, it is

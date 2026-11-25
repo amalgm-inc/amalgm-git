@@ -175,6 +175,16 @@ int daemonize(void);
 #define GIT_REPO_VERSION_READ 1
 
 /*
+ * The Amalgm gate (AMALGM.md section 1): a covered repository carries
+ * version 2 and an object format named for our Git, which every other
+ * tool refuses before it reads or writes anything. Our Git reads the
+ * names as SHA-1 and SHA-256, and version 2 only with extensions.amalgm.
+ */
+#define AMALGM_REPO_VERSION 2
+#define AMALGM_GATE_SHA1 "needs-amalgm-git"
+#define AMALGM_GATE_SHA256 "needs-amalgm-git-sha256"
+
+/*
  * You _have_ to initialize a `struct repository_format` using
  * `= REPOSITORY_FORMAT_INIT` before calling `read_repository_format()`.
  */
@@ -186,6 +196,7 @@ struct repository_format {
 	int relative_worktrees;
 	int submodule_path_cfg;
 	char *amalgm;	/* extensions.amalgm: the id of a covered repository */
+	int amalgm_gate;	/* extensions.objectformat names the Amalgm gate */
 	int is_bare;
 	int hash_algo;
 	int compat_hash_algo;
