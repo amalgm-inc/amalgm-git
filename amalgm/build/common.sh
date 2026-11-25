@@ -25,7 +25,7 @@ build_into() {
 	cp "$ROOT/COPYING" "$ROOT/LGPL-2.1" "$prefix/share/licenses/git/"
 }
 
-# size <dir>: bytes on disk, links counted once
+# size <dir>: bytes of its files, links counted once (Git for Windows' SDK has no du)
 size() {
-	du -sk "$1" | awk '{printf "%.1f MB\n", $1 / 1024}'
+	find "$1" -type f -exec cat {} + | wc -c | awk '{printf "%.1f MB\n", $1 / 1048576}'
 }
