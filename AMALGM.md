@@ -69,10 +69,16 @@ and then, before it reads anything else of the repository:
    directory (volume serial and file index on Windows). If this process
    already asked for that key (the same repository reached by another
    path), go on.
-3. **A child of a holder?** If the key is listed in `AMALGM_BATON`, a parent
-   process (the Git that ran this hook, alias or `rebase` step) holds the
-   turn for this repository. Go on without asking. A child that reaches a
-   different covered repository asks for it.
+3. **A child of a holder?** `AMALGM_BATON` holds one line per turn a
+   parent process holds: `<key> <pid> <start>`, the holder's process id and
+   its start time as the system reports it. If a line names this key and its
+   holder is still the same running process, a parent (the Git that ran
+   this hook, alias or `rebase` step) holds the turn: go on without asking.
+   A line whose holder has ended, or whose pid now names another process,
+   counts for nothing, so a child that outlives its parent asks for itself.
+   When the system will not say (no permission to look), the line
+   counts. A child that reaches a different covered repository asks for
+   it.
 4. **Ask.** Connect to the endpoint and write one line:
 
    ```
@@ -82,8 +88,9 @@ and then, before it reads anything else of the repository:
    - `<id>`: the tag's value.
    - `<command>`: the name of the Git command this process runs, as Git
      knows it (`status`, `commit`, `upload-pack`, `fsmonitor--daemon`),
-     after aliases. `-` when the process is not a Git command (a program
-     linked with Git's library).
+     after aliases. `alias` for a `!` alias, which runs a shell command.
+     `-` when the process is not a Git command (a program linked with Git's
+     library).
    - `<commondir>`: the absolute path of the common Git directory as this
      Git sees it, last, so it may hold spaces. A path with a newline is
      not asked; Git warns and goes on without a turn.
@@ -98,7 +105,8 @@ and then, before it reads anything else of the repository:
    After go, Git writes nothing more and reads nothing more, and it keeps
    the connection open until the process ends. The runtime learns that the
    command ended when the connection closes, however it ends: exit, crash,
-   `kill -9`. The connection is never inherited by a child process.
+   `kill -9`. The connection is closed in every program Git runs, so no
+   child keeps it open.
 
    How the ask can end:
 
@@ -108,17 +116,20 @@ and then, before it reads anything else of the repository:
    | No endpoint is set | no runtime on this computer | goes on, silently |
    | No such socket or pipe; the socket refuses (`ENOENT`, `ECONNREFUSED`, `ERROR_FILE_NOT_FOUND`) | nobody listening | goes on, silently |
    | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | one warning (section 6); runs without a turn |
-   | The runtime closes without a byte | the runtime let this Git go without a turn | goes on, silently |
+   | The runtime closes without a byte | the runtime stopped mid-ask | one warning; runs without a turn |
    | No byte by the deadline | the runtime is stuck | one warning; runs without a turn |
+   | `w` keeps coming past the overall cap | the runtime keeps this Git out too long | one warning; runs without a turn |
 
    A busy Windows pipe (`ERROR_PIPE_BUSY`) is waited for within the
-   deadline.
-5. **Tell the children.** Only after go: add the key to `AMALGM_BATON`, so
-   every process this Git starts goes on for this repository without
-   asking (step 3). A Git that runs without a turn lists nothing, so its
-   children ask for themselves.
+   deadline. On macOS a full listen queue also answers `ECONNREFUSED`, so
+   Git tries again for 50 ms before it reads that as nobody listening.
+5. **Tell the children.** Only after go: add `<key> <pid> <start>` to
+   `AMALGM_BATON`, so every process this Git starts goes on for this
+   repository without asking (step 3). A Git that runs without a turn lists
+   nothing, so its children ask for themselves.
 6. **The deadline.** `AMALGM_BATON_WAIT_MS` milliseconds (default 60000),
-   from the ask and again from each `w`.
+   from the ask and again from each `w`. However many `w` come, Git waits
+   no more than `AMALGM_BATON_MAX_WAIT_MS` (default 600000) in all.
 7. **Read the format again.** Once it asked, Git reads the repository's
    format a second time, so a change the runtime made while Git waited is
    seen.
@@ -131,15 +142,22 @@ with no more work on the repository:
 - **The fsmonitor daemon.** It watches the repository for hours and never
   writes it, so it lets go at start.
 
-A process that closed its turn never asks again.
+Letting go also takes this process's lines out of `AMALGM_BATON`, and a
+process that let go never asks again.
+
+A Git that detaches into the background (`git maintenance run --detach`,
+`gc --auto`) becomes a new process. If it held a turn, it keeps the same
+connection and lists itself under its new pid. If it ran under a parent's
+turn, it asks for its own, because its parent may end first.
 
 ### Environment variables
 
 | Variable | Set by | Meaning |
 | --- | --- | --- |
-| `AMALGM_BATON` | our Git, for its children | Newline-separated keys of the repositories this process tree holds the turn for. Listed only after go. Never set it by hand. |
+| `AMALGM_BATON` | our Git, for its children | One line per held turn: `<key> <pid> <start>` (step 3). Listed only after go. Never set it by hand. |
 | `AMALGM_BATON_RUNTIME` | the runtime, for the Git commands it runs itself | Any non-empty value: this Git asks nothing. |
 | `AMALGM_BATON_WAIT_MS` | anyone (tests) | The deadline of step 6. |
+| `AMALGM_BATON_MAX_WAIT_MS` | anyone (tests) | The overall cap of step 6. |
 
 ## 4. What the runtime does
 
@@ -179,9 +197,16 @@ To the helper:
 | `go <n>` | send Git `<n>` the byte `g` |
 | `wait <n>` | send Git `<n>` the byte `w` |
 
-The helper decides nothing and waits for nothing on its own. When its
-standard input closes it exits, and every Git that was waiting goes on
-(end of stream).
+The helper decides nothing and waits for nothing on its own, with one
+exception. When its standard input closes, the runtime is gone: the helper
+answers `go` to every Git still waiting and to every new ask, keeps its
+endpoint, and exits once every Git it let go has ended. Until then a new
+helper gets `error endpoint in use`, so a runtime that starts again never
+writes under a Git an earlier runtime let go; it starts its helper again
+until it gets `ready`.
+
+The runtime sends `w` to a Git it holds back after 1 s and then every
+10 s, well inside the deadline.
 
 ### Write
 
@@ -247,6 +272,8 @@ it says so once, on standard error, and goes on without a turn:
 | Not allowed to ask | `amalgm: not allowed to ask the runtime at '<endpoint>' (<reason>); running without a turn` |
 | The ask failed some other way | `amalgm: cannot ask the runtime at '<endpoint>' (<reason>); running without a turn` |
 | The deadline passed | `amalgm: no answer from the runtime for '<dir>'; running without a turn` |
+| The runtime closed without a byte | `amalgm: the runtime closed without answering for '<dir>'; running without a turn` |
+| `w` past the overall cap | `amalgm: waited too long for the turn on '<dir>'; running without a turn` |
 | `<commondir>` holds a newline | `amalgm: cannot name '<dir>' to the runtime; running without a turn` |
 | The tag is not a valid id | `amalgm: '<dir>' has a bad extensions.amalgm; running without a turn` |
 | The common directory cannot be identified | `amalgm: cannot identify '<dir>'; running without a turn` |
@@ -257,7 +284,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.2`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.3`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the tag off by hand
@@ -282,6 +309,10 @@ git config -f .git/config core.repositoryformatversion 0
 - A stock Git that someone runs on a repository whose tag was taken off.
 - A Git that opens a repository, lets go in the pager, and then writes again
   (no Git command does this).
+- A hook in another pid namespace (`bwrap --unshare-pid`) cannot see its
+  holder, so it asks for itself. If the runtime holds that ask back until
+  the holder ends, the hook waits out its deadline and runs without a
+  turn.
 - Git sends the command name only. The first word after it (`stash push`,
   `remote add`) would cost nothing to send, but options may stand before it
   (`git stash -q list`), so it is not sent.

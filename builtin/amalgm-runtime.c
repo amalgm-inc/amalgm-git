@@ -12,7 +12,13 @@
  * It decides nothing: it relays asks and sends the byte it is told to
  * send, `g` for go and `w` for still waiting. On Windows its pipe lets a
  * sandboxed Git of the same user ask, which a pipe with the default
- * security does not. When standard input closes it exits.
+ * security does not.
+ *
+ * When standard input closes, the runtime is gone. The helper then answers
+ * `g` to every ask, waiting or new, keeps its endpoint so no new helper
+ * takes it, and exits once no Git it let go still holds a turn: a runtime
+ * that starts again finds the endpoint in use until then, and never
+ * writes under a Git an earlier runtime let go.
  */
 #include "builtin.h"
 #include "gettext.h"
@@ -27,9 +33,11 @@
 #include <poll.h>
 #endif
 
-#define MAX_ASK 4400	/* "amalgm 1 " + id + command + a path */
+#define MAX_ASK 65536	/* "amalgm 1 " + id + command + a path */
 
 static unsigned long asks;
+static int draining;		/* standard input closed: go to all, then exit */
+static unsigned long holders;	/* connections answered `g` and still open */
 
 #ifdef GIT_WINDOWS_NATIVE
 static CRITICAL_SECTION mu;
@@ -46,6 +54,8 @@ static void say(const char *fmt, ...)
 {
 	va_list ap;
 
+	if (draining)
+		return;	/* nobody reads */
 	va_start(ap, fmt);
 	vprintf(fmt, ap);
 	va_end(ap);
@@ -105,11 +115,13 @@ static void runtime_line(char *line)
 struct conn {
 	HANDLE h;
 	unsigned long n;	/* 0 until it asked */
+	int go;			/* answered `g` */
 	struct conn *link;
 };
 
 static struct conn *conns;
 static wchar_t pipe_name[MAX_PATH];
+static HANDLE drained;
 
 /* one overlapped transfer, waited for without end; bytes moved or -1 */
 static int pipe_io(HANDLE h, int writing, void *buf, DWORD len)
@@ -128,11 +140,21 @@ static int pipe_io(HANDLE h, int writing, void *buf, DWORD len)
 	return ok ? (int)n : -1;
 }
 
+/* called with LOCK() held */
+static void give(struct conn *c, char b)
+{
+	pipe_io(c->h, 1, &b, 1);
+	if (b == 'g' && !c->go) {
+		c->go = 1;
+		holders++;
+	}
+}
+
 static void send_byte(unsigned long n, char b)
 {
 	for (struct conn *c = conns; c; c = c->link)
 		if (c->n == n) {
-			pipe_io(c->h, 1, &b, 1);
+			give(c, b);
 			return;
 		}
 }
@@ -160,9 +182,15 @@ static DWORD WINAPI conn_thread(void *data)
 			c->link = conns;
 			conns = c;
 			say("ask %lu %s", c->n, line.buf + strlen("amalgm 1 "));
+			if (draining)
+				give(c, 'g');
 		} else {
 			say("error ask");
 		}
+		UNLOCK();
+	} else if (line.len >= MAX_ASK) {
+		LOCK();
+		say("error ask");
 		UNLOCK();
 	}
 	/* our Git writes nothing more: wait for it to close */
@@ -177,6 +205,8 @@ static DWORD WINAPI conn_thread(void *data)
 			;
 		*p = c->link;
 		say("exit %lu", c->n);
+		if (c->go && !--holders && draining)
+			SetEvent(drained);
 	}
 	CloseHandle(c->h);
 	UNLOCK();
@@ -287,7 +317,8 @@ static int serve(const char *endpoint)
 	HANDLE inst, t;
 
 	InitializeCriticalSection(&mu);
-	if (xutftowcs(pipe_name, endpoint, MAX_PATH) < 0 || pipe_security(&pipe_sa)) {
+	drained = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (!drained || xutftowcs(pipe_name, endpoint, MAX_PATH) < 0 || pipe_security(&pipe_sa)) {
 		say("error listen");
 		return 1;
 	}
@@ -310,6 +341,15 @@ static int serve(const char *endpoint)
 		runtime_line(line.buf);
 		UNLOCK();
 	}
+	LOCK();
+	draining = 1;
+	for (struct conn *c = conns; c; c = c->link)
+		if (!c->go)
+			give(c, 'g');
+	if (holders) {
+		UNLOCK();
+		WaitForSingleObject(drained, INFINITE);
+	}
 	exit(0);	/* closes every pipe */
 }
 
@@ -318,21 +358,31 @@ static int serve(const char *endpoint)
 struct conn {
 	int fd;
 	unsigned long n;	/* 0 until it asked */
+	int go;			/* answered `g` */
 	struct strbuf buf;
 };
 
 static struct conn **conns;
 static size_t conns_nr, conns_alloc;
 
+static void give(struct conn *c, char b)
+{
+#ifdef MSG_NOSIGNAL
+	send(c->fd, &b, 1, MSG_NOSIGNAL);
+#else
+	send(c->fd, &b, 1, 0);
+#endif
+	if (b == 'g' && !c->go) {
+		c->go = 1;
+		holders++;
+	}
+}
+
 static void send_byte(unsigned long n, char b)
 {
 	for (size_t i = 0; i < conns_nr; i++)
 		if (conns[i]->n == n) {
-#ifdef MSG_NOSIGNAL
-			send(conns[i]->fd, &b, 1, MSG_NOSIGNAL);
-#else
-			send(conns[i]->fd, &b, 1, 0);
-#endif
+			give(conns[i], b);
 			return;
 		}
 }
@@ -343,6 +393,8 @@ static void conn_drop(size_t i)
 
 	if (c->n)
 		say("exit %lu", c->n);
+	if (c->go)
+		holders--;
 	close(c->fd);
 	strbuf_release(&c->buf);
 	free(c);
@@ -363,8 +415,12 @@ static int conn_read(struct conn *c)
 		return 0;	/* our Git writes nothing more */
 	strbuf_add(&c->buf, buf, n);
 	nl = memchr(c->buf.buf, '\n', c->buf.len);
-	if (!nl)
-		return c->buf.len >= MAX_ASK;
+	if (!nl) {
+		if (c->buf.len < MAX_ASK)
+			return 0;
+		say("error ask");
+		return 1;
+	}
 	*nl = '\0';
 	{
 		struct strbuf words = STRBUF_INIT;
@@ -379,6 +435,8 @@ static int conn_read(struct conn *c)
 	c->n = ++asks;
 	say("ask %lu %s", c->n, c->buf.buf + strlen("amalgm 1 "));
 	strbuf_release(&c->buf);
+	if (draining)
+		give(c, 'g');
 	return 0;
 }
 
@@ -405,7 +463,7 @@ static int listen_on(const char *endpoint)
 	if (fd < 0)
 		return -1;
 	mask = umask(077);
-	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || listen(fd, 128)) {
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || listen(fd, SOMAXCONN)) {
 		umask(mask);
 		close(fd);
 		return -1;
@@ -423,6 +481,7 @@ static int serve(const char *endpoint)
 	struct pollfd *p = NULL;
 	size_t p_alloc = 0;
 	int lfd = listen_on(endpoint);
+	int full = 0;	/* out of descriptors: accept again shortly */
 
 	if (lfd < 0) {
 		if (lfd == -1)
@@ -434,18 +493,23 @@ static int serve(const char *endpoint)
 	for (;;) {
 		int n;
 
+		if (draining && !holders) {
+			unlink(endpoint);
+			exit(0);
+		}
 		ALLOC_GROW(p, conns_nr + 2, p_alloc);
-		p[0].fd = 0;
+		p[0].fd = draining ? -1 : 0;
 		p[0].events = POLLIN;
-		p[1].fd = lfd;
+		p[1].fd = full ? -1 : lfd;
 		p[1].events = POLLIN;
 		for (size_t i = 0; i < conns_nr; i++) {
 			p[i + 2].fd = conns[i]->fd;
 			p[i + 2].events = POLLIN;
 		}
-		n = poll(p, conns_nr + 2, -1);
+		n = poll(p, conns_nr + 2, full ? 100 : -1);
 		if (n < 0 && errno != EINTR)
 			die_errno("poll");
+		full = 0;
 		if (n > 0) {
 			/* connections first, back to front, as conn_drop moves the last */
 			for (size_t i = conns_nr; i-- > 0;)
@@ -454,7 +518,8 @@ static int serve(const char *endpoint)
 			if (p[1].revents & POLLIN) {
 				int fd;
 
-				while ((fd = accept(lfd, NULL, NULL)) >= 0) {
+				while ((fd = accept(lfd, NULL, NULL)) >= 0 ||
+				       ((errno == EMFILE || errno == ENFILE) && !(full = 1))) {
 					struct conn *c;
 
 					fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -471,8 +536,11 @@ static int serve(const char *endpoint)
 				ssize_t r = read(0, buf, sizeof(buf));
 
 				if (!r || (r < 0 && errno != EINTR && errno != EAGAIN)) {
-					unlink(endpoint);
-					exit(0);
+					draining = 1;
+					for (size_t i = 0; i < conns_nr; i++)
+						if (conns[i]->n && !conns[i]->go)
+							give(conns[i], 'g');
+					continue;
 				}
 				if (r > 0)
 					strbuf_add(&in, buf, r);

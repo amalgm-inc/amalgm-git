@@ -396,6 +396,7 @@ static int handle_alias(struct strvec *args, struct string_list *expanded_aliase
 			int nongit_ok;
 
 			/* Aliases expect GIT_PREFIX, GIT_DIR etc to be set */
+			amalgm_baton_command("alias");	/* sent to the runtime when Git asks */
 			setup_git_directory_gently(the_repository, &nongit_ok);
 
 			commit_pager_choice();

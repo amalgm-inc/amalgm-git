@@ -18,7 +18,16 @@ void amalgm_baton_command(const char *name);
  */
 int amalgm_baton_take(const char *commondir, const char *id);
 
-/* Close every turn this process holds, for good (pager, fsmonitor). */
+/*
+ * Close every turn this process holds, for good (pager, fsmonitor), and
+ * stop telling its children that it holds them.
+ */
 void amalgm_baton_release(void);
+
+/*
+ * In the child of daemonize(): this process now holds the turns its
+ * connections came with, and asks for the ones a parent held for it.
+ */
+void amalgm_baton_daemonized(void);
 
 #endif

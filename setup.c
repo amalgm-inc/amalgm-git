@@ -2306,6 +2306,7 @@ int daemonize(void)
 	close(1);
 	close(2);
 	sanitize_stdfds();
+	amalgm_baton_daemonized();	/* this process may outlive its parent */
 	return 0;
 #endif
 }

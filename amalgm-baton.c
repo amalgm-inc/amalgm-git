@@ -8,10 +8,12 @@
  * deadline. It keeps that connection open until it exits, so the runtime
  * learns when the command ends however it ends.
  *
- * AMALGM_BATON lists the "dev:ino" of every common directory a parent
- * holds the turn for: a child (a hook, an alias) does not ask for those,
- * so it never waits on its own parent. AMALGM_BATON_RUNTIME, set to
- * anything, means this Git is the runtime's own and asks nothing.
+ * AMALGM_BATON lists "<dev:ino> <pid> <start>" for every common directory
+ * a live ancestor holds the turn for: a child (a hook, an alias) does not
+ * ask for those while that ancestor lives, so it never waits on its own
+ * parent, and a program that outlives the holder asks for itself.
+ * AMALGM_BATON_RUNTIME, set to anything, means this Git is the runtime's
+ * own and asks nothing.
  */
 #include "git-compat-util.h"
 #include "amalgm-baton.h"
@@ -28,6 +30,9 @@
 #include <sys/un.h>
 #include <poll.h>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #ifdef GIT_WINDOWS_NATIVE
 typedef HANDLE amalgm_conn;
@@ -39,6 +44,8 @@ typedef int amalgm_conn;
 
 struct amalgm_hold {
 	amalgm_conn conn;	/* the open ask, or NO_CONN */
+	char *dir, *id;		/* what to ask with */
+	int by_parent;		/* skipped because a live ancestor holds it */
 };
 
 /* key "dev:ino" of a common directory, or "?path"; util = struct amalgm_hold */
@@ -54,6 +61,7 @@ enum amalgm_ask {
 	ASK_DENIED,	/* a sandbox stands between Git and the runtime */
 	ASK_CLOSED,	/* the runtime let this Git go without a turn */
 	ASK_LATE,	/* the deadline passed */
+	ASK_TOO_LONG,	/* `w` for longer than AMALGM_BATON_MAX_WAIT_MS */
 	ASK_FAILED,	/* anything else */
 };
 
@@ -108,8 +116,29 @@ static uint64_t amalgm_left_ms(uint64_t end)
 	return now >= end ? 0 : (end - now) / 1000000 + 1;
 }
 
-/* the runtime's answer byte: 1 when it means "still waiting" (and restarts `*end`) */
-static int amalgm_still_waiting(char b, uint64_t *end, uint64_t wait_ns)
+struct amalgm_clock {
+	uint64_t end;		/* the deadline */
+	uint64_t cap;		/* no deadline restarts past this */
+	uint64_t wait_ns;
+	int capped;		/* the deadline stands at the cap */
+};
+
+static void amalgm_clock_start(struct amalgm_clock *c)
+{
+	uint64_t now = getnanotime();
+
+	c->wait_ns = 1000000ull * git_env_ulong("AMALGM_BATON_WAIT_MS", 60000);
+	c->cap = now + 1000000ull * git_env_ulong("AMALGM_BATON_MAX_WAIT_MS", 600000);
+	c->end = now + c->wait_ns;
+	c->capped = 0;
+	if (c->end >= c->cap) {
+		c->end = c->cap;
+		c->capped = 1;
+	}
+}
+
+/* the runtime's answer byte: 1 when it means "still waiting" (and restarts the deadline) */
+static int amalgm_still_waiting(char b, struct amalgm_clock *c)
 {
 	if (b != 'w')
 		return 0;
@@ -117,20 +146,29 @@ static int amalgm_still_waiting(char b, uint64_t *end, uint64_t wait_ns)
 		amalgm_waiting_said = 1;
 		fprintf_ln(stderr, _("amalgm: waiting for this project's turn"));
 	}
-	*end = getnanotime() + wait_ns;
+	c->end = getnanotime() + c->wait_ns;
+	if (c->end >= c->cap) {
+		c->end = c->cap;
+		c->capped = 1;
+	}
 	return 1;
+}
+
+static enum amalgm_ask amalgm_late(const struct amalgm_clock *c)
+{
+	return c->capped ? ASK_TOO_LONG : ASK_LATE;
 }
 
 /* "dev:ino" of the common directory (volume serial and file index on Windows) */
 static int amalgm_dir_key(const char *dir, struct strbuf *key)
 {
 #ifdef GIT_WINDOWS_NATIVE
-	wchar_t wdir[MAX_PATH];
+	wchar_t wdir[MAX_LONG_PATH];
 	BY_HANDLE_FILE_INFORMATION i;
 	HANDLE h;
 	int ok;
 
-	if (xutftowcs_path(wdir, dir) < 0)
+	if (xutftowcs_long_path(wdir, dir) < 0)
 		return -1;
 	h = CreateFileW(wdir, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 			NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -209,9 +247,9 @@ static int amalgm_io(HANDLE h, int writing, void *buf, DWORD len, uint64_t end,
 }
 
 static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
-				  uint64_t wait_ns, amalgm_conn *conn, struct strbuf *why)
+				  amalgm_conn *conn, struct strbuf *why)
 {
-	uint64_t end = getnanotime() + wait_ns;
+	struct amalgm_clock c;
 	wchar_t wep[MAX_PATH];
 	HANDLE h;
 	DWORD err;
@@ -222,6 +260,7 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 		strbuf_addstr(why, "the endpoint is too long");
 		return ASK_FAILED;
 	}
+	amalgm_clock_start(&c);
 	for (;;) {
 		/* never inherited: no SECURITY_ATTRIBUTES */
 		h = CreateFileW(wep, GENERIC_READ | GENERIC_WRITE, 0, NULL,
@@ -231,22 +270,22 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 		err = GetLastError();
 		if (err != ERROR_PIPE_BUSY)
 			return amalgm_ask_end(err, why);
-		if (!amalgm_left_ms(end))
-			return ASK_LATE;
-		WaitNamedPipeW(wep, (DWORD)amalgm_left_ms(end));
+		if (!amalgm_left_ms(c.end))
+			return amalgm_late(&c);
+		WaitNamedPipeW(wep, (DWORD)amalgm_left_ms(c.end));
 	}
-	n = amalgm_io(h, 1, (void *)line, (DWORD)strlen(line), end, &err);
+	n = amalgm_io(h, 1, (void *)line, (DWORD)strlen(line), c.end, &err);
 	if (n >= 0)
 		do {
-			n = amalgm_io(h, 0, &b, 1, end, &err);
-		} while (n == 1 && amalgm_still_waiting(b, &end, wait_ns));
+			n = amalgm_io(h, 0, &b, 1, c.end, &err);
+		} while (n == 1 && amalgm_still_waiting(b, &c));
 	if (n == 1) {
 		*conn = h;
 		return ASK_GO;
 	}
 	CloseHandle(h);
 	if (n == -2)
-		return ASK_LATE;
+		return amalgm_late(&c);
 	if (!n)
 		return ASK_CLOSED;
 	return amalgm_ask_end(err, why);
@@ -278,11 +317,25 @@ static enum amalgm_ask amalgm_ask_errno(int e, struct strbuf *why)
 	}
 }
 
-static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
-				  uint64_t wait_ns, amalgm_conn *conn, struct strbuf *why)
+/*
+ * macOS refuses a connection while the listener's queue is full, the same
+ * way it refuses one when nobody listens; try again for a moment.
+ */
+static int amalgm_refused_again(int e, uint64_t until)
 {
-	uint64_t end = getnanotime() + wait_ns;
+#ifdef __APPLE__
+	return e == ECONNREFUSED && getnanotime() < until;
+#else
+	return 0;
+#endif
+}
+
+static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
+				  amalgm_conn *conn, struct strbuf *why)
+{
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	struct amalgm_clock c;
+	uint64_t refused_until;
 	struct pollfd p;
 	enum amalgm_ask ret;
 	int fd, flags, e;
@@ -294,6 +347,9 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 		return ASK_FAILED;
 	}
 	memcpy(sa.sun_path, endpoint, strlen(endpoint) + 1);
+	amalgm_clock_start(&c);
+	refused_until = getnanotime() + 50000000ull;
+again:
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0) {
 		e = errno;
@@ -316,8 +372,8 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 		if (e == EINTR)
 			continue;
 		if (e == EAGAIN) {	/* the listener's queue is full */
-			if (!amalgm_left_ms(end)) {
-				ret = ASK_LATE;
+			if (!amalgm_left_ms(c.end)) {
+				ret = amalgm_late(&c);
 				goto fail;
 			}
 			sleep_millisec(1);
@@ -328,12 +384,17 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 
 			p.fd = fd;
 			p.events = POLLOUT;
-			if (poll(&p, 1, (int)amalgm_left_ms(end)) <= 0) {
-				ret = ASK_LATE;
+			if (poll(&p, 1, (int)amalgm_left_ms(c.end)) <= 0) {
+				ret = amalgm_late(&c);
 				goto fail;
 			}
 			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) || !e)
 				break;
+		}
+		if (amalgm_refused_again(e, refused_until)) {
+			close(fd);
+			sleep_millisec(1);
+			goto again;
 		}
 		ret = amalgm_ask_errno(e, why);
 		goto fail;
@@ -350,17 +411,17 @@ static enum amalgm_ask amalgm_ask(const char *endpoint, const char *line,
 	for (;;) {
 		p.fd = fd;
 		p.events = POLLIN;
-		n = poll(&p, 1, (int)amalgm_left_ms(end));
+		n = poll(&p, 1, (int)amalgm_left_ms(c.end));
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0) {
-			ret = ASK_LATE;
+			ret = amalgm_late(&c);
 			goto fail;
 		}
 		n = read(fd, &b, 1);
 		if (n < 0 && (errno == EINTR || errno == EAGAIN))
 			continue;
-		if (n == 1 && amalgm_still_waiting(b, &end, wait_ns))
+		if (n == 1 && amalgm_still_waiting(b, &c))
 			continue;
 		break;
 	}
@@ -381,6 +442,101 @@ static void amalgm_conn_close(amalgm_conn c)
 }
 #endif
 
+static uintmax_t amalgm_self(void)
+{
+#ifdef GIT_WINDOWS_NATIVE
+	return GetCurrentProcessId();
+#else
+	return getpid();
+#endif
+}
+
+/*
+ * When process `pid` started, as text: 0 with `start` filled, -1 when no
+ * such process runs, 1 when this cannot be told (then it may run).
+ */
+static int amalgm_started(uintmax_t pid, struct strbuf *start)
+{
+#ifdef GIT_WINDOWS_NATIVE
+	FILETIME made, gone, k, u;
+	DWORD code;
+	HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+	int ret = 1;
+
+	if (!h)
+		return GetLastError() == ERROR_INVALID_PARAMETER ? -1 : 1;
+	if (GetExitCodeProcess(h, &code) && code != STILL_ACTIVE)
+		ret = -1;
+	else if (GetProcessTimes(h, &made, &gone, &k, &u)) {
+		strbuf_addf(start, "%"PRIuMAX,
+			    ((uintmax_t)made.dwHighDateTime << 32) | made.dwLowDateTime);
+		ret = 0;
+	}
+	CloseHandle(h);
+	return ret;
+#else
+	if (kill((pid_t)pid, 0) && errno == ESRCH)
+		return -1;
+#if defined(__linux__)
+	{
+		struct strbuf stat = STRBUF_INIT;
+		char path[64], *p;
+		int ret = 1;
+
+		xsnprintf(path, sizeof(path), "/proc/%"PRIuMAX"/stat", pid);
+		if (strbuf_read_file(&stat, path, 1024) > 0 &&
+		    (p = strrchr(stat.buf, ')'))) {
+			/* after "pid (comm)": state is field 3, starttime field 22 */
+			int field = 2;
+
+			for (p++; *p && field < 22; p++)
+				if (*p == ' ')
+					field++;
+			if (field == 22) {
+				strbuf_add(start, p, strspn(p, "0123456789"));
+				ret = start->len ? 0 : 1;
+			}
+		}
+		strbuf_release(&stat);
+		return ret;
+	}
+#elif defined(__APPLE__)
+	{
+		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+		struct kinfo_proc kp;
+		size_t len = sizeof(kp);
+
+		if (sysctl(mib, 4, &kp, &len, NULL, 0))
+			return 1;
+		if (!len)
+			return -1;
+		strbuf_addf(start, "%ld.%06ld", (long)kp.kp_proc.p_starttime.tv_sec,
+			    (long)kp.kp_proc.p_starttime.tv_usec);
+		return 0;
+	}
+#else
+	return 1;
+#endif
+#endif
+}
+
+/* one line of AMALGM_BATON: "<key> <pid> <start>"; 0 when it parses */
+static int amalgm_line(char *line, char **key, uintmax_t *pid, char **start)
+{
+	char *sp = strchr(line, ' '), *end;
+
+	if (!sp)
+		return -1;
+	*sp++ = '\0';
+	*key = line;
+	*pid = strtoumax(sp, &end, 10);
+	if (end == sp || *end != ' ' || !end[1])
+		return -1;
+	*start = end + 1;
+	return 0;
+}
+
+/* whether a line of AMALGM_BATON names `key` held by a live process */
 static int amalgm_listed(const char *key)
 {
 	struct string_list l = STRING_LIST_INIT_DUP;
@@ -388,83 +544,116 @@ static int amalgm_listed(const char *key)
 	int found = 0;
 
 	string_list_split(&l, v ? v : "", "\n", -1);
-	for (size_t i = 0; i < l.nr; i++)
-		found |= !strcmp(l.items[i].string, key);
+	for (size_t i = 0; i < l.nr && !found; i++) {
+		struct strbuf now = STRBUF_INIT;
+		char *k, *start;
+		uintmax_t pid;
+		int alive;
+
+		if (amalgm_line(l.items[i].string, &k, &pid, &start) || strcmp(k, key))
+			continue;
+		alive = amalgm_started(pid, &now);
+		/* a pid used again by another process is not the holder */
+		found = !alive ? !strcmp(now.buf, start) || !strcmp(start, "-") : alive > 0;
+		strbuf_release(&now);
+	}
 	string_list_clear(&l, 0);
 	return found;
 }
 
-static void amalgm_list(const char *key)
+/* drop this process's lines for `key` (all keys when NULL) */
+static void amalgm_unlist(const char *key)
 {
+	struct string_list l = STRING_LIST_INIT_DUP;
+	struct strbuf nv = STRBUF_INIT;
 	const char *v = getenv("AMALGM_BATON");
-	char *nv = xstrfmt("%s%s%s", v ? v : "", v && *v ? "\n" : "", key);
+	uintmax_t self = amalgm_self();
 
-	setenv("AMALGM_BATON", nv, 1);
-	free(nv);
+	if (!v)
+		return;
+	string_list_split(&l, v, "\n", -1);
+	for (size_t i = 0; i < l.nr; i++) {
+		char *copy = xstrdup(l.items[i].string), *k, *start;
+		uintmax_t pid;
+		int mine = !amalgm_line(copy, &k, &pid, &start) && pid == self &&
+			   (!key || !strcmp(k, key));
+
+		free(copy);
+		if (mine || !*l.items[i].string)
+			continue;
+		strbuf_addf(&nv, "%s%s", nv.len ? "\n" : "", l.items[i].string);
+	}
+	if (nv.len)
+		setenv("AMALGM_BATON", nv.buf, 1);
+	else
+		unsetenv("AMALGM_BATON");
+	strbuf_release(&nv);
+	string_list_clear(&l, 0);
 }
 
-static struct amalgm_hold *amalgm_remember(const char *key)
+/* tell this process's children that it holds `key` */
+static void amalgm_list(const char *key)
 {
-	struct amalgm_hold *h = xmalloc(sizeof(*h));
+	struct strbuf line = STRBUF_INIT, start = STRBUF_INIT;
+	const char *v;
+
+	amalgm_unlist(key);
+	v = getenv("AMALGM_BATON");
+	if (amalgm_started(amalgm_self(), &start))
+		strbuf_addch(&start, '-');
+	strbuf_addf(&line, "%s%s%s %"PRIuMAX" %s", v && *v ? v : "", v && *v ? "\n" : "",
+		    key, amalgm_self(), start.buf);
+	setenv("AMALGM_BATON", line.buf, 1);
+	strbuf_release(&line);
+	strbuf_release(&start);
+}
+
+static struct amalgm_hold *amalgm_remember(const char *key, const char *dir,
+					   const char *id)
+{
+	struct amalgm_hold *h = xcalloc(1, sizeof(*h));
 
 	h->conn = NO_CONN;
+	h->dir = xstrdup(dir);
+	h->id = xstrdup(id);
 	string_list_append(&amalgm_held, key)->util = h;
 	return h;
 }
 
-int amalgm_baton_take(const char *commondir, const char *id)
+/* ask for `h`'s turn; 1 when this process asked */
+static int amalgm_ask_for(const char *key, struct amalgm_hold *h)
 {
-	struct strbuf key = STRBUF_INIT, why = STRBUF_INIT;
-	const char *runtime = getenv("AMALGM_BATON_RUNTIME");
-	const char *dir = *commondir ? commondir : ".";
+	struct strbuf why = STRBUF_INIT;
 	const char *endpoint;
-	struct amalgm_hold *h;
 	enum amalgm_ask asked;
 	char *abs, *line;
-	int ret = 0;
 
-	if (runtime && *runtime)
-		return 0;	/* the runtime's own Git */
-
-	if (amalgm_dir_key(dir, &key)) {
-		strbuf_addf(&key, "?%s", dir);
-		if (!unsorted_string_list_lookup(&amalgm_held, key.buf)) {
-			warning_errno(_("amalgm: cannot identify '%s'; running without a turn"), dir);
-			amalgm_remember(key.buf);
-		}
-		goto out;
-	}
-	if (unsorted_string_list_lookup(&amalgm_held, key.buf))
-		goto out;	/* asked, or decided, already */
-	h = amalgm_remember(key.buf);
-	if (amalgm_listed(key.buf))
-		goto out;	/* a parent holds this project's turn */
-	if (!amalgm_valid_id(id)) {
-		warning(_("amalgm: '%s' has a bad extensions.amalgm; running without a turn"), dir);
-		goto out;
+	if (!amalgm_valid_id(h->id)) {
+		warning(_("amalgm: '%s' has a bad extensions.amalgm; running without a turn"), h->dir);
+		return 0;
 	}
 	endpoint = amalgm_get_endpoint();
 	if (!endpoint)
-		goto out;	/* no runtime on this computer */
-	abs = absolute_pathdup(dir);
+		return 0;	/* no runtime on this computer */
+	abs = absolute_pathdup(h->dir);
 	if (strchr(abs, '\n')) {
-		warning(_("amalgm: cannot name '%s' to the runtime; running without a turn"), dir);
+		warning(_("amalgm: cannot name '%s' to the runtime; running without a turn"), h->dir);
 		free(abs);
-		goto out;
+		return 0;
 	}
-	line = xstrfmt("amalgm 1 %s %s %s\n", id, amalgm_cmd, abs);
+	line = xstrfmt("amalgm 1 %s %s %s\n", h->id, amalgm_cmd, abs);
 	free(abs);
-	asked = amalgm_ask(endpoint, line,
-			   1000000ull * git_env_ulong("AMALGM_BATON_WAIT_MS", 60000),
-			   &h->conn, &why);
+	asked = amalgm_ask(endpoint, line, &h->conn, &why);
 	free(line);
-	ret = 1;
 	switch (asked) {
 	case ASK_GO:
-		amalgm_list(key.buf);
+		amalgm_list(key);
 		break;
 	case ASK_NOBODY:
+		break;
 	case ASK_CLOSED:
+		warning(_("amalgm: the runtime closed without answering for '%s'; running without a turn"),
+			h->dir);
 		break;
 	case ASK_DENIED:
 		warning(_("amalgm: not allowed to ask the runtime at '%s' (%s); running without a turn"),
@@ -475,13 +664,61 @@ int amalgm_baton_take(const char *commondir, const char *id)
 			endpoint, why.buf);
 		break;
 	case ASK_LATE:
-		warning(_("amalgm: no answer from the runtime for '%s'; running without a turn"), dir);
+		warning(_("amalgm: no answer from the runtime for '%s'; running without a turn"), h->dir);
+		break;
+	case ASK_TOO_LONG:
+		warning(_("amalgm: waited too long for the turn on '%s'; running without a turn"), h->dir);
 		break;
 	}
+	strbuf_release(&why);
+	return 1;
+}
+
+int amalgm_baton_take(const char *commondir, const char *id)
+{
+	struct strbuf key = STRBUF_INIT;
+	const char *runtime = getenv("AMALGM_BATON_RUNTIME");
+	const char *dir = *commondir ? commondir : ".";
+	struct amalgm_hold *h;
+	int ret = 0;
+
+	if (runtime && *runtime)
+		return 0;	/* the runtime's own Git */
+
+	if (amalgm_dir_key(dir, &key)) {
+		strbuf_addf(&key, "?%s", dir);
+		if (!unsorted_string_list_lookup(&amalgm_held, key.buf)) {
+			warning_errno(_("amalgm: cannot identify '%s'; running without a turn"), dir);
+			amalgm_remember(key.buf, dir, id);
+		}
+		goto out;
+	}
+	if (unsorted_string_list_lookup(&amalgm_held, key.buf))
+		goto out;	/* asked, or decided, already */
+	h = amalgm_remember(key.buf, dir, id);
+	if (amalgm_listed(key.buf)) {
+		h->by_parent = 1;	/* a live ancestor holds this project's turn */
+		goto out;
+	}
+	ret = amalgm_ask_for(key.buf, h);
 out:
 	strbuf_release(&key);
-	strbuf_release(&why);
 	return ret;
+}
+
+void amalgm_baton_daemonized(void)
+{
+	for (size_t i = 0; i < amalgm_held.nr; i++) {
+		const char *key = amalgm_held.items[i].string;
+		struct amalgm_hold *h = amalgm_held.items[i].util;
+
+		if (h->conn != NO_CONN)
+			amalgm_list(key);	/* the connection came along; the holder is now this process */
+		else if (h->by_parent) {
+			h->by_parent = 0;	/* the ancestor may end before this daemon: ask */
+			amalgm_ask_for(key, h);
+		}
+	}
 }
 
 void amalgm_baton_release(void)
@@ -493,4 +730,5 @@ void amalgm_baton_release(void)
 		amalgm_conn_close(h->conn);
 		h->conn = NO_CONN;
 	}
+	amalgm_unlist(NULL);	/* what this process starts from now asks for itself */
 }
