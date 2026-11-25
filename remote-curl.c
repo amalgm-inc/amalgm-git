@@ -26,6 +26,7 @@
 #include "transport.h"
 #include "url.h"
 #include "write-or-die.h"
+#include "amalgm-baton.h"
 
 static struct remote *remote;
 /* always ends with a trailing slash */
@@ -1558,6 +1559,9 @@ int cmd_main(int argc, const char **argv)
 	struct strbuf buf = STRBUF_INIT;
 	int nongit;
 	int ret = 1;
+
+	/* a helper a Git runs for itself, which asked or decided already */
+	amalgm_baton_command("remote-curl", argc, argv);
 
 	setup_git_directory_gently(the_repository, &nongit);
 	if (argc < 2) {

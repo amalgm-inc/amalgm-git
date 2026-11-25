@@ -260,6 +260,7 @@
 #include "advice.h"
 #include "sigchain.h"
 #include "thread-utils.h"
+#include "amalgm-baton.h"
 
 #define TR2_CAT "gvfs-helper"
 
@@ -5789,6 +5790,9 @@ int cmd_main(int argc, const char **argv)
 	};
 
 	enum gh__error_code ec = GH__ERROR_CODE__OK;
+
+	/* a helper a Git runs for itself, which asked or decided already */
+	amalgm_baton_command("gvfs-helper", argc, argv);
 
 	if (argc > 1 && !strcmp(argv[1], "-h"))
 		usage_with_options(main_usage, main_options);

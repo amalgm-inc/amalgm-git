@@ -20,8 +20,13 @@ void amalgm_baton_command(const char *name, int argc, const char **argv);
  * for its answer, and keep the connection open until this process exits.
  * Returns 1 when this process asked, so the caller reads the repository's
  * format again; else 0.
+ *
+ * `may_stop` says nothing has been touched yet: the repository this process
+ * opens first, before any work. Only then may a write that cannot ask stop
+ * (AMALGM.md section 5); every later ask, such as a submodule opened inside
+ * the process or a daemon's ask after its fork, only warns.
  */
-int amalgm_baton_take(const char *commondir, const char *id);
+int amalgm_baton_take(const char *commondir, const char *id, int may_stop);
 
 /*
  * Close every turn this process holds, for good (the fsmonitor daemon), and

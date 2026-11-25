@@ -779,7 +779,7 @@ static int read_and_verify_repository_format(struct repository_format *format,
 		/* a covered repository: take the baton, then read it again */
 		char *dir = xstrndup(sb.buf, dirlen);
 
-		if (amalgm_baton_take(dir, format->amalgm))
+		if (amalgm_baton_take(dir, format->amalgm, 1))
 			read_repository_format(format, sb.buf);
 		free(dir);
 	}
@@ -2489,6 +2489,12 @@ static void copy_templates(struct repository *repo, const char *option_template)
 		strbuf_release(&err);
 		goto close_free_return;
 	}
+	/* a template is never a synced repository: its tag would travel to every new one */
+	if (template_format.amalgm) {
+		warning(_("not copying templates from '%s': it has extensions.amalgm"),
+			template_dir);
+		goto close_free_return;
+	}
 
 	strbuf_addstr(&path, repo_get_common_dir(repo));
 	strbuf_complete(&path, '/');
@@ -2529,13 +2535,15 @@ void initialize_repository_version(struct repository *repo,
 
 	if (reinit) {
 		struct strbuf config = STRBUF_INIT;
+		struct repository_format gate_fmt = REPOSITORY_FORMAT_INIT;
 
 		repo_common_path_append(repo, &config, "config");
-		read_repository_format(&repo_fmt, config.buf);
+		read_repository_format(&gate_fmt, config.buf);
 		strbuf_release(&config);
 		/* init run again keeps the Amalgm gate: its version and its object format */
-		amalgm_gate = repo_fmt.amalgm && repo_fmt.amalgm_gate &&
-			repo_fmt.version == AMALGM_REPO_VERSION;
+		amalgm_gate = gate_fmt.amalgm && gate_fmt.amalgm_gate &&
+			gate_fmt.version == AMALGM_REPO_VERSION;
+		clear_repository_format(&gate_fmt);
 	}
 
 	/*
@@ -2573,8 +2581,16 @@ void initialize_repository_version(struct repository *repo,
 		repo_config_set_gently(repo, "extensions.refstorage", NULL);
 	}
 
-	if (reinit && repo_fmt.v1_only_extensions.nr)
-		target_version = GIT_REPO_VERSION_READ;
+	if (reinit) {
+		struct strbuf config = STRBUF_INIT;
+
+		/* read after the writes above, as Git does */
+		repo_common_path_append(repo, &config, "config");
+		read_repository_format(&repo_fmt, config.buf);
+		strbuf_release(&config);
+		if (repo_fmt.v1_only_extensions.nr)
+			target_version = GIT_REPO_VERSION_READ;
+	}
 	if (amalgm_gate)
 		target_version = AMALGM_REPO_VERSION;
 	clear_repository_format(&repo_fmt);

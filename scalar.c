@@ -30,6 +30,7 @@
 #include "object-name.h"
 #include "remote.h"
 #include "path.h"
+#include "amalgm-baton.h"
 
 /*
  * The `core.gvfs` bitmask that `scalar clone` configures for enlistments
@@ -1645,6 +1646,9 @@ int cmd_main(int argc, const char **argv)
 {
 	struct strbuf scalar_usage = STRBUF_INIT;
 	int i;
+
+	/* scalar changes the repositories it registers */
+	amalgm_baton_command("scalar", argc, argv);
 
 	if (is_unattended()) {
 		setenv("GIT_ASKPASS", "", 0);

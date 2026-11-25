@@ -12,6 +12,7 @@
 #include "url.h"
 #include "urlmatch.h"
 #include "trace2.h"
+#include "amalgm-baton.h"
 
 static const char http_fetch_usage[] = "git http-fetch "
 "[-c] [-t] [-a] [-v] [--recover] [-w ref] [--stdin | --packfile=hash | commit-id] url";
@@ -109,6 +110,9 @@ int cmd_main(int argc, const char **argv)
 	struct object_id packfile_hash;
 	struct strvec index_pack_args = STRVEC_INIT;
 	int ret;
+
+	/* a helper a Git runs for itself, which asked or decided already */
+	amalgm_baton_command("http-fetch", argc, argv);
 
 	setup_git_directory_gently(the_repository, &nongit);
 

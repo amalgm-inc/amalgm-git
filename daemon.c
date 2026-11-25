@@ -12,6 +12,7 @@
 #include "setup.h"
 #include "strbuf.h"
 #include "string-list.h"
+#include "amalgm-baton.h"
 
 #ifdef NO_INITGROUPS
 #define initgroups(x, y) (0) /* nothing */
@@ -1265,6 +1266,9 @@ int cmd_main(int argc, const char **argv)
 	struct credentials *cred = NULL;
 	int i;
 	int ret;
+
+	/* a server: the Gits it runs for its clients ask for themselves */
+	amalgm_baton_command("daemon", 0, NULL);
 
 	for (i = 1; i < argc; i++) {
 		const char *arg = argv[i];

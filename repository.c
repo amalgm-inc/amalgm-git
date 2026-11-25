@@ -267,7 +267,7 @@ static int read_repository_format_from_commondir(struct repository_format *forma
 	read_repository_format(format, sb.buf);
 	/* a covered repository: take the baton, then read it again */
 	if (format->version >= 1 && format->amalgm &&
-	    amalgm_baton_take(commondir, format->amalgm))
+	    amalgm_baton_take(commondir, format->amalgm, 0))
 		read_repository_format(format, sb.buf);
 	strbuf_reset(&sb);
 

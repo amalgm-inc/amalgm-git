@@ -948,7 +948,7 @@ static void amalgm_baton_dashed(const char **argv)
 		strbuf_addf(&config, "%s/config", commondir.buf);
 		read_repository_format(&format, config.buf);
 		if (format.version >= 1 && format.amalgm)
-			amalgm_baton_take(commondir.buf, format.amalgm);
+			amalgm_baton_take(commondir.buf, format.amalgm, 1);
 	}
 	clear_repository_format(&format);
 	strbuf_release(&config);

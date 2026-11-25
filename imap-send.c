@@ -37,6 +37,7 @@
 #ifdef USE_CURL_FOR_IMAP_SEND
 #include "git-curl-compat.h"
 #include "http.h"
+#include "amalgm-baton.h"
 #endif
 
 #if defined(USE_CURL_FOR_IMAP_SEND)
@@ -1810,6 +1811,9 @@ int cmd_main(int argc, const char **argv)
 	int total;
 	int nongit_ok;
 	int ret;
+
+	/* imap-send only reads the repository */
+	amalgm_baton_command("imap-send", argc, argv);
 
 	setup_git_directory_gently(the_repository, &nongit_ok);
 	repo_config(the_repository, git_imap_config, &server);

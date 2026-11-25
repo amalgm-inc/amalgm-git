@@ -50,8 +50,9 @@ struct amalgm_hold {
 
 /* key "dev:ino" of a common directory, or "?path"; util = struct amalgm_hold */
 static struct string_list amalgm_held = STRING_LIST_INIT_DUP;
-static const char *amalgm_cmd = "-";
-static int amalgm_reads = 1;	/* this command only reads the repository */
+static const char *amalgm_cmd = "?";	/* a program that never names its command writes */
+static int amalgm_reads;	/* this command only reads the repository */
+static int amalgm_decided;	/* a repository was decided: work may have begun */
 static char *amalgm_endpoint;
 static int amalgm_endpoint_read;
 static int amalgm_waiting_said;
@@ -87,54 +88,105 @@ static const char *const amalgm_read_commands[] = {
 	NULL
 };
 
-/* `arg` is `opt`, or `opt=...` when `opt` is long */
-static int amalgm_is_opt(const char *arg, const char *opt)
+/*
+ * A spec names one option that only reads: "--x" matches "--x" and
+ * "--x=v"; "--x=" or "-x=" also takes the next argument as its value; "-x?"
+ * takes only a value joined to it ("-n5"). An option that no spec names
+ * exactly, an abbreviation included, writes.
+ */
+static size_t amalgm_spec_len(const char *spec)
 {
-	const char *rest;
-
-	if (!skip_prefix(arg, opt, &rest))
-		return 0;
-	return !*rest || (opt[1] == '-' && *rest == '=');
+	return strcspn(spec, "=?");
 }
 
-static int amalgm_any_opt(int argc, const char **argv, const char *const *opts)
+static const char *amalgm_long(const char *arg, const char *const *specs)
 {
-	for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
-		for (const char *const *o = opts; *o; o++)
-			if (amalgm_is_opt(argv[i], *o))
-				return 1;
+	size_t len = strcspn(arg, "=");
+
+	for (; specs && *specs; specs++)
+		if ((*specs)[1] == '-' && amalgm_spec_len(*specs) == len &&
+		    !strncmp(arg, *specs, len))
+			return *specs;
+	return NULL;
+}
+
+static const char *amalgm_short(char c, const char *const *specs)
+{
+	for (; specs && *specs; specs++)
+		if ((*specs)[1] == c && c != '-' && amalgm_spec_len(*specs) == 2)
+			return *specs;
+	return NULL;
+}
+
+static int amalgm_marks(const char *spec, const char *const *marks)
+{
+	size_t len = amalgm_spec_len(spec);
+
+	for (; marks && *marks; marks++)
+		if (strlen(*marks) == len && !strncmp(spec, *marks, len))
+			return 1;
 	return 0;
 }
 
 /*
- * The arguments that are not options, skipping the values of the options in
- * `valued` given apart (`--file x`); *first is set to the first of them.
+ * Reads `argv` as Git's option parser would. Returns 1 when every option is
+ * one of `reads`. Counts the arguments that are not options into *n, *first
+ * being the first of them given before "--", and sets *marked when an option
+ * of `marks` was given. With `stop`, it reads only up to the first argument
+ * that is not an option, and a "--" before it counts as unknown.
  */
-static int amalgm_positionals(int argc, const char **argv,
-			      const char *const *valued, const char **first)
+static int amalgm_scan(int argc, const char **argv, const char *const *reads,
+		       const char *const *marks, int stop, int *n,
+		       const char **first, int *marked)
 {
-	int n = 0, dashdash = 0;
+	int all = 1, dashdash = 0;
 
+	*n = 0;
 	*first = NULL;
+	*marked = 0;
 	for (int i = 1; i < argc; i++) {
-		const char *a = argv[i];
+		const char *a = argv[i], *s;
 
-		if (!dashdash && !strcmp(a, "--")) {
+		if (dashdash || *a != '-' || !a[1]) {
+			if (!dashdash && !*n)
+				*first = a;
+			(*n)++;
+			if (stop)
+				break;
+			continue;
+		}
+		if (!strcmp(a, "--")) {
 			dashdash = 1;
+			if (stop)
+				return 0;
 			continue;
 		}
-		if (!dashdash && *a == '-') {
-			for (const char *const *o = valued; o && *o; o++)
-				if (!strcmp(a, *o) && i + 1 < argc) {
+		if (a[1] == '-') {
+			if (!(s = amalgm_long(a, reads))) {
+				all = 0;
+				continue;
+			}
+			*marked |= amalgm_marks(s, marks);
+			if (s[amalgm_spec_len(s)] == '=' && !strchr(a, '=') && i + 1 < argc)
+				i++;
+			continue;
+		}
+		for (const char *c = a + 1; *c; c++) {
+			if (!(s = amalgm_short(*c, reads))) {
+				all = 0;
+				break;
+			}
+			*marked |= amalgm_marks(s, marks);
+			if (s[2] == '?')
+				break;
+			if (s[2] == '=') {
+				if (!c[1] && i + 1 < argc)
 					i++;
-					break;
-				}
-			continue;
+				break;
+			}
 		}
-		if (!n++)
-			*first = a;
 	}
-	return n;
+	return all;
 }
 
 static int amalgm_one_of(const char *s, const char *const *list)
@@ -147,91 +199,133 @@ static int amalgm_one_of(const char *s, const char *const *list)
 
 #define LIST(...) ((const char *const[]){ __VA_ARGS__, NULL })
 
+/* `git <name> <word>`, the word given first and nothing before it */
+static int amalgm_first_word(int argc, const char **argv, const char *const *words)
+{
+	return argc > 1 && amalgm_one_of(argv[1], words);
+}
+
+/* the word that chooses, with only options of `pre` before it; 0 when something else comes first */
+static int amalgm_word(int argc, const char **argv, const char *const *pre,
+		       const char **sub)
+{
+	int n, marked;
+
+	return amalgm_scan(argc, argv, pre, NULL, 1, &n, sub, &marked);
+}
+
 /* Whether `git <argv>` only reads; when unsure, it writes. */
 static int amalgm_command_reads(const char *name, int argc, const char **argv)
 {
 	const char *sub;
-	int n;
+	int n, marked;
 
 	if (amalgm_one_of(name, amalgm_read_commands))
+		return 1;
+	/*
+	 * Helpers a Git runs for itself, which asked or decided already, and
+	 * servers, whose Gits ask for themselves; imap-send only reads.
+	 */
+	if (starts_with(name, "remote-") || starts_with(name, "credential-") ||
+	    amalgm_one_of(name, LIST("difftool--helper", "gvfs-helper", "http-fetch",
+				     "imap-send", "daemon", "http-backend")))
 		return 1;
 	if (!argv)
 		argc = 0;
 	if (!strcmp(name, "config")) {
-		if (amalgm_any_opt(argc, argv, LIST("--add", "--replace-all", "--unset",
-						    "--unset-all", "--rename-section",
-						    "--remove-section", "-e", "--edit")))
+		if (!amalgm_scan(argc, argv,
+				 LIST("--global", "--system", "--local", "--worktree", "-f=",
+				      "--file=", "--blob=", "--get", "--get-all", "--get-regexp",
+				      "--get-urlmatch", "--get-color", "--get-colorbool", "-l",
+				      "--list", "--type=", "--no-type", "--bool", "--int",
+				      "--bool-or-int", "--path", "--expiry-date", "-z", "--null",
+				      "--name-only", "--no-name-only", "--show-names",
+				      "--no-show-names", "--show-origin", "--show-scope",
+				      "--includes", "--no-includes", "--default=", "--fixed-value",
+				      "--all", "--regexp", "--value=", "--url="),
+				 LIST("--get", "--get-all", "--get-regexp", "--get-urlmatch",
+				      "--get-color", "--get-colorbool", "-l", "--list"),
+				 0, &n, &sub, &marked))
 			return 0;
-		n = amalgm_positionals(argc, argv, LIST("-f", "--file", "--blob", "--type",
-							"--default", "--comment", "--value"), &sub);
-		if (amalgm_one_of(sub, LIST("set", "unset", "rename-section",
-					    "remove-section", "edit")))
+		if (amalgm_one_of(sub, LIST("get", "list")))
+			return 1;
+		if (amalgm_one_of(sub, LIST("set", "unset", "rename-section", "remove-section",
+					    "edit")))
 			return 0;
-		return amalgm_one_of(sub, LIST("get", "list")) || n == 1 ||
-			amalgm_any_opt(argc, argv, LIST("--get", "--get-all", "--get-regexp",
-							"--get-urlmatch", "--get-color",
-							"--get-colorbool", "-l", "--list"));
+		return n == 1 || marked;
 	}
-	if (!strcmp(name, "branch")) {
-		if (amalgm_any_opt(argc, argv, LIST("-d", "-D", "--delete", "-m", "-M", "--move",
-						    "-c", "-C", "--copy", "-u", "--set-upstream-to",
-						    "--unset-upstream", "--edit-description",
-						    "-f", "--force", "-t", "--track", "--no-track",
-						    "--recurse-submodules", "--create-reflog")))
-			return 0;
-		n = amalgm_positionals(argc, argv, LIST("--sort", "--format", "--contains",
-							"--no-contains", "--merged",
-							"--no-merged", "--points-at"), &sub);
-		return !n || amalgm_any_opt(argc, argv, LIST("-l", "--list", "--show-current",
-							     "--contains", "--no-contains",
-							     "--merged", "--no-merged",
-							     "--points-at", "-v", "-vv",
-							     "--verbose"));
-	}
-	if (!strcmp(name, "tag")) {
-		if (amalgm_any_opt(argc, argv, LIST("-d", "--delete", "-a", "--annotate",
-						    "-s", "--sign", "-u", "--local-user", "-m",
-						    "--message", "-F", "--file", "-f", "--force",
-						    "-e", "--edit", "--create-reflog", "--trailer")))
-			return 0;
-		n = amalgm_positionals(argc, argv, LIST("--sort", "--format", "--contains",
-							"--no-contains", "--merged",
-							"--no-merged", "--points-at"), &sub);
-		return !n || amalgm_any_opt(argc, argv, LIST("-l", "--list", "-v", "--verify",
-							     "--contains", "--no-contains",
-							     "--merged", "--no-merged",
-							     "--points-at"));
-	}
+	if (!strcmp(name, "branch"))
+		/* `-v` does not list: `branch -v new` makes a branch */
+		return amalgm_scan(argc, argv,
+				   LIST("-l", "--list", "--show-current", "-a", "--all", "-r",
+					"--remotes", "-v", "--verbose", "-q", "--quiet", "--color",
+					"--no-color", "--column", "--no-column", "--abbrev",
+					"--no-abbrev", "-i", "--ignore-case", "--omit-empty",
+					"--sort=", "--format=", "--contains", "--no-contains",
+					"--merged", "--no-merged", "--points-at="),
+				   LIST("-l", "--list", "--show-current", "--contains",
+					"--no-contains", "--merged", "--no-merged", "--points-at"),
+				   0, &n, &sub, &marked) && (!n || marked);
+	if (!strcmp(name, "tag"))
+		return amalgm_scan(argc, argv,
+				   LIST("-l", "--list", "-n?", "--sort=", "--format=", "--contains",
+					"--no-contains", "--merged", "--no-merged", "--points-at=",
+					"--column", "--no-column", "--color", "--no-color", "-i",
+					"--ignore-case", "--omit-empty", "-v", "--verify"),
+				   LIST("-l", "--list", "-n", "--contains", "--no-contains",
+					"--merged", "--no-merged", "--points-at", "-v", "--verify"),
+				   0, &n, &sub, &marked) && (!n || marked);
 	if (!strcmp(name, "hash-object"))
-		return !amalgm_any_opt(argc, argv, LIST("-w"));
+		return amalgm_scan(argc, argv,
+				   LIST("-t=", "--stdin", "--stdin-paths", "--path=",
+					"--no-filters", "--literally"),
+				   NULL, 0, &n, &sub, &marked);
 	if (!strcmp(name, "symbolic-ref"))
-		return !amalgm_any_opt(argc, argv, LIST("-d", "--delete", "-m")) &&
-			amalgm_positionals(argc, argv, NULL, &sub) == 1;
+		return amalgm_scan(argc, argv,
+				   LIST("-q", "--quiet", "--short", "--no-short", "--recurse",
+					"--no-recurse"),
+				   NULL, 0, &n, &sub, &marked) && n == 1;
 	if (!strcmp(name, "fsck"))
-		return !amalgm_any_opt(argc, argv, LIST("--lost-found"));
-	if (!strcmp(name, "pack-objects"))
-		return amalgm_any_opt(argc, argv, LIST("--stdout"));
+		return amalgm_scan(argc, argv,
+				   LIST("--unreachable", "--dangling", "--no-dangling", "--root",
+					"--tags", "--cache", "--no-reflogs", "--full", "--no-full",
+					"--connectivity-only", "--no-connectivity-only", "--strict",
+					"-v", "--verbose", "--name-objects", "--no-name-objects",
+					"--progress", "--no-progress", "--references",
+					"--no-references"),
+				   NULL, 0, &n, &sub, &marked);
+	if (!strcmp(name, "pack-objects")) {
+		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
+			if (!strcmp(argv[i], "--stdout"))
+				return 1;
+		return 0;
+	}
 
-	/* commands whose first word chooses: no word, or a word that reads */
-	n = amalgm_positionals(argc, argv, LIST("--ref"), &sub);
+	/* commands whose first word chooses */
 	if (!strcmp(name, "stash"))
-		return amalgm_one_of(sub, LIST("list", "show"));
-	if (!strcmp(name, "worktree"))
-		return amalgm_one_of(sub, LIST("list"));
-	if (!strcmp(name, "sparse-checkout"))
-		return amalgm_one_of(sub, LIST("list"));
+		return amalgm_first_word(argc, argv, LIST("list", "show"));
+	if (!strcmp(name, "worktree") || !strcmp(name, "sparse-checkout"))
+		return amalgm_first_word(argc, argv, LIST("list"));
 	if (!strcmp(name, "bundle"))
-		return amalgm_one_of(sub, LIST("verify", "list-heads"));
+		return amalgm_first_word(argc, argv, LIST("verify", "list-heads"));
 	if (!strcmp(name, "refs"))
-		return amalgm_one_of(sub, LIST("list", "exists", "verify"));
+		return amalgm_first_word(argc, argv, LIST("list", "exists", "verify"));
+	if (!strcmp(name, "reflog")) {
+		/* a word that is no subcommand, or an option first, shows */
+		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
+			if (amalgm_one_of(argv[i], LIST("write", "delete", "drop", "expire")))
+				return 0;
+		return 1;
+	}
 	if (!strcmp(name, "remote"))
-		return !n || amalgm_one_of(sub, LIST("show", "get-url"));
+		return amalgm_word(argc, argv, LIST("-v", "--verbose"), &sub) &&
+			(!sub || amalgm_one_of(sub, LIST("show", "get-url")));
 	if (!strcmp(name, "notes"))
-		return !n || amalgm_one_of(sub, LIST("list", "show"));
-	if (!strcmp(name, "reflog"))
-		return !n || amalgm_one_of(sub, LIST("show", "exists", "list"));
+		return amalgm_word(argc, argv, LIST("--ref="), &sub) &&
+			(!sub || amalgm_one_of(sub, LIST("list", "show")));
 	if (!strcmp(name, "submodule") || !strcmp(name, "submodule--helper"))
-		return !n || amalgm_one_of(sub, LIST("status", "summary"));
+		return amalgm_word(argc, argv, LIST("-q", "--quiet"), &sub) &&
+			(!sub || amalgm_one_of(sub, LIST("status", "summary")));
 	return 0;
 }
 
@@ -791,21 +885,46 @@ static struct amalgm_hold *amalgm_remember(const char *key, const char *dir,
 	return h;
 }
 
+/*
+ * A write that cannot ask stops, before it touches anything, when `may_stop`;
+ * a read, or a later ask, warns and runs without a turn.
+ */
+static void amalgm_cannot_ask(const struct amalgm_hold *h, int may_stop,
+			      const char *what)
+{
+	if (may_stop && !amalgm_reads) {
+		struct strbuf at = STRBUF_INIT;
+
+		strbuf_add_absolute_path(&at, h->dir);
+		strbuf_strip_suffix(&at, "/.git");
+		/* nothing is touched yet: Git asks while it opens the repository */
+		die(_("amalgm: 'git %s' changes the Amalgm-synced repository '%s', so it must first\n"
+		      "ask the Amalgm runtime for its turn. %s.\n"
+		      "Nothing was changed. Run the same command again outside the sandbox."),
+		    amalgm_cmd, at.buf, what);
+	}
+	warning(_("amalgm: %s; %s without a turn"), what,
+		amalgm_reads ? "reading" : "running");
+}
+
 /* ask for `h`'s turn; 1 when this process asked */
-static int amalgm_ask_for(const char *key, struct amalgm_hold *h)
+static int amalgm_ask_for(const char *key, struct amalgm_hold *h, int may_stop)
 {
 	struct strbuf why = STRBUF_INIT;
 	const char *endpoint;
 	enum amalgm_ask asked;
 	char *abs, *line;
 
-	if (!amalgm_valid_id(h->id)) {
-		warning(_("amalgm: '%s' has a bad extensions.amalgm; running without a turn"), h->dir);
-		return 0;
-	}
 	endpoint = amalgm_get_endpoint();
 	if (!endpoint)
 		return 0;	/* no runtime on this computer */
+	if (!amalgm_valid_id(h->id)) {
+		char *what = xstrfmt(_("Its extensions.amalgm is not a valid tag, so Git cannot ask"));
+
+		amalgm_cannot_ask(h, may_stop, what);
+		free(what);
+		return 0;
+	}
 	abs = absolute_pathdup(h->dir);
 	if (strchr(abs, '\n')) {
 		warning(_("amalgm: cannot name '%s' to the runtime; running without a turn"), h->dir);
@@ -826,22 +945,15 @@ static int amalgm_ask_for(const char *key, struct amalgm_hold *h)
 		warning(_("amalgm: the runtime closed without answering for '%s'; running without a turn"),
 			h->dir);
 		break;
-	case ASK_DENIED:
-		if (!amalgm_reads) {
-			struct strbuf at = STRBUF_INIT;
+	case ASK_DENIED: {
+		char *what = xstrfmt(_("This process is not allowed to reach the runtime at '%s' (%s),\n"
+				       "most likely because it runs in a sandbox"),
+				     endpoint, why.buf);
 
-			strbuf_add_absolute_path(&at, h->dir);
-			strbuf_strip_suffix(&at, "/.git");
-			/* nothing is touched yet: Git asks while it opens the repository */
-			die(_("amalgm: 'git %s' changes the Amalgm-synced repository '%s', so it must first\n"
-			      "ask the Amalgm runtime for its turn. This process is not allowed to reach the\n"
-			      "runtime at '%s' (%s), most likely because it runs in a sandbox.\n"
-			      "Nothing was changed. Run the same command again outside the sandbox."),
-			    amalgm_cmd, at.buf, endpoint, why.buf);
-		}
-		warning(_("amalgm: not allowed to ask the runtime at '%s' (%s); reading without a turn"),
-			endpoint, why.buf);
+		amalgm_cannot_ask(h, may_stop, what);
+		free(what);
 		break;
+	}
 	case ASK_FAILED:
 		warning(_("amalgm: cannot ask the runtime at '%s' (%s); running without a turn"),
 			endpoint, why.buf);
@@ -857,7 +969,7 @@ static int amalgm_ask_for(const char *key, struct amalgm_hold *h)
 	return 1;
 }
 
-int amalgm_baton_take(const char *commondir, const char *id)
+int amalgm_baton_take(const char *commondir, const char *id, int may_stop)
 {
 	struct strbuf key = STRBUF_INIT;
 	const char *runtime = getenv("AMALGM_BATON_RUNTIME");
@@ -883,8 +995,9 @@ int amalgm_baton_take(const char *commondir, const char *id)
 		h->by_parent = 1;	/* a live ancestor holds this project's turn */
 		goto out;
 	}
-	ret = amalgm_ask_for(key.buf, h);
+	ret = amalgm_ask_for(key.buf, h, may_stop && !amalgm_decided);
 out:
+	amalgm_decided = 1;
 	strbuf_release(&key);
 	return ret;
 }
@@ -899,7 +1012,7 @@ void amalgm_baton_daemonized(void)
 			amalgm_list(key);	/* the connection came along; the holder is now this process */
 		else if (h->by_parent) {
 			h->by_parent = 0;	/* the ancestor may end before this daemon: ask */
-			amalgm_ask_for(key, h);
+			amalgm_ask_for(key, h, 0);	/* work may have begun: only warn */
 		}
 	}
 }

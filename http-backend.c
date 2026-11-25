@@ -23,6 +23,7 @@
 #include "protocol.h"
 #include "date.h"
 #include "write-or-die.h"
+#include "amalgm-baton.h"
 
 static const char content_type[] = "Content-Type";
 static const char content_length[] = "Content-Length";
@@ -771,6 +772,8 @@ int cmd_main(int argc UNUSED, const char **argv UNUSED)
 	int i;
 	struct strbuf hdr = STRBUF_INIT;
 
+	/* a server: the Gits it runs for its clients ask for themselves */
+	amalgm_baton_command("http-backend", 0, NULL);
 	set_die_routine(die_webcgi);
 	set_die_is_recursing_routine(die_webcgi_recursing);
 

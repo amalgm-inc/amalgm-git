@@ -21,23 +21,69 @@ connection.
 
 A repository is **covered** when the `config` of its common Git directory
 (`.git` for an ordinary checkout; the main checkout's `.git` for a linked
-worktree; the directory itself for a bare repository) carries the tag:
+worktree; the directory itself for a bare repository) carries the **gate**:
 
 ```
 [core]
-	repositoryformatversion = 1
+	repositoryformatversion = 2
 [extensions]
 	amalgm = <id>
+	objectFormat = needs-amalgm-git
+[index]
+	version = 4
 ```
 
-`<id>` is one token of 1 to 64 printable characters with no space. Our Git
-sends it in its ask and never interprets it; the runtime may ignore it and
-tell repositories apart by their common directory.
+and its index is written at version 4.
 
-Every other Git refuses a covered repository ("unknown repository
-extension"), and so do libgit2, go-git and dulwich, so none of them can
-write while the runtime is mid-change. A repository without the tag is not
-covered: our Git asks nothing.
+- `extensions.amalgm = <id>` is the **tag**. `<id>` is one token of 1 to
+  64 printable characters with no space. Our Git sends it in its ask and
+  never interprets it; the runtime may ignore it and tell repositories
+  apart by their common directory.
+- `repositoryformatversion = 2` is a version no other Git reads. Our Git
+  reads version 2 only when the tag is there.
+- `objectFormat = needs-amalgm-git` names the hash (SHA-1); a SHA-256
+  repository carries `needs-amalgm-git-sha256`. Our Git reads these two
+  names as SHA-1 and SHA-256. Every other Git stops at the value and prints
+  it, so the person reads what to do:
+
+  ```
+  error: invalid value for 'extensions.objectformat': 'needs-amalgm-git'
+  fatal: bad config line 9 in file .git/config
+  ```
+
+- Index version 4 is a floor, for isomorphic-git, which checks no format:
+  it cannot read a version 4 index, so its `status` and `commit` fail.
+
+Every other reader refuses the gate before it reads or writes anything:
+stock Git, Apple's and Git for Windows (`config --get` included), libgit2
+(pygit2, LibGit2Sharp), JGit, go-git, dulwich and gitoxide
+(`handoffs/git-baton-20261124/results/s4`). isomorphic-git's `log` still
+reads and its `branch` still writes a ref.
+
+**Putting the gate on.** Our Git refuses a half-made gate (version 2
+without the tag), so the order is fixed:
+
+```
+git config index.version 4
+git update-index --index-version 4
+git config core.repositoryformatversion 1
+git config extensions.amalgm <id>
+git config core.repositoryformatversion 2
+git config extensions.objectFormat needs-amalgm-git    # or needs-amalgm-git-sha256
+```
+
+Taking it off is section 8.
+
+**What keeps the gate.** `git init` run again in a covered repository keeps
+version 2 and the gate's object format. `git worktree add` shares the
+common directory, so a new worktree is covered. A copy of the folder
+carries the gate. A clone does not: the runtime puts the gate on a clone in
+its ground when it registers it, as on any new `.git`. A template directory
+that carries the tag is not copied (`git init` warns `not copying templates
+from '<dir>': it has extensions.amalgm`), so no new repository is born with
+another's tag.
+
+A repository without the tag is not covered: our Git asks nothing.
 
 ## 2. Where the runtime listens
 
@@ -122,10 +168,36 @@ and then, before it reads anything else of the repository:
    | `g` or any byte but `w` | go | holds the turn; step 5 |
    | No endpoint is set | no runtime on this computer | goes on, silently |
    | No such socket or pipe; the socket refuses (`ENOENT`, `ECONNREFUSED`, `ERROR_FILE_NOT_FOUND`) | nobody listening | goes on, silently |
-   | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | one warning (section 6); runs without a turn |
+   | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | a write stops; a read warns and runs without a turn (below) |
    | The runtime closes without a byte | the runtime stopped mid-ask | one warning; runs without a turn |
    | No byte by the deadline | the runtime is stuck | one warning; runs without a turn |
    | `w` keeps coming past the overall cap | the runtime keeps this Git out too long | one warning; runs without a turn |
+
+   A tag that is not a valid id cannot be asked for, and is met like a
+   refused connection.
+
+   **The stop.** When the ask is not allowed, a command that would change
+   the repository fails before it has touched anything: Git asks while it
+   opens the repository, before it reads or writes anything of it. It exits
+   128 with the message of section 6, and the repository stays byte for
+   byte as it was. The person, or the agent, runs the same command again
+   outside the sandbox, where it asks and goes. Only the first repository
+   a process opens can stop it; a repository it reaches later (a
+   submodule, after work began) warns and runs without a turn, so a stop
+   never leaves a command half done. A runtime that is not there
+   (`ENOENT`, `ECONNREFUSED`, no endpoint) stops nothing.
+
+   Which commands read is decided from the command line alone, by the
+   command and its arguments (`amalgm_command_reads`): `status`, `log`,
+   `diff`, `show`, `rev-parse`, `ls-files` and the other commands that never
+   write; `config --get`, `branch` and `tag` that only list, `stash list`,
+   `worktree list`, `remote -v`, `submodule status` and the like. Any
+   command or form not named is a write. So is a command line Git would
+   read only by guessing: an abbreviated option (`config --unse`), an option
+   the list does not know, or a program that never names its command.
+   Helpers and servers that run under a command that already asked
+   (`remote-*`, `credential-*`, `http-fetch`, `daemon`, `http-backend`)
+   read.
 
    A busy Windows pipe (`ERROR_PIPE_BUSY`) is waited for within the
    deadline. On macOS a full listen queue also answers `ECONNREFUSED`, so
@@ -281,24 +353,39 @@ Every Git that ran or was refused without asking printed the one warning
 (section 6) and nothing else from Amalgm. How an agent behaves when its
 sandbox refuses Git: not seen in these runs.
 
-A Git that is not allowed to ask runs without a turn and says so once. To
-cover agents, add the endpoint to each agent's sandbox allowance; on
-Windows, serve the endpoint with the helper.
+Since `amalgm.9` (stage 5), a write that is not allowed to ask stops
+instead (section 3, "The stop"); a read runs without a turn and says so
+once. To let agents write without leaving their sandbox, add the endpoint
+to each agent's sandbox allowance; on Windows, serve the endpoint with the
+helper.
 
-## 6. Warnings
+## 6. Warnings and the stop
 
-Our Git never fails a command because of the turn. When something is wrong
-it says so once, on standard error, and goes on without a turn:
+Our Git fails a command because of the turn in one case only: a write that
+is not allowed to ask (section 3, "The stop"). It prints, and exits 128:
+
+```
+fatal: amalgm: 'git <command>' changes the Amalgm-synced repository '<worktree>', so it must first
+ask the Amalgm runtime for its turn. This process is not allowed to reach the runtime at '<endpoint>' (<reason>),
+most likely because it runs in a sandbox.
+Nothing was changed. Run the same command again outside the sandbox.
+```
+
+With a tag that is not a valid id, the middle sentence is `Its
+extensions.amalgm is not a valid tag, so Git cannot ask.`
+
+Otherwise, when something is wrong it says so once, on standard error, and
+goes on without a turn:
 
 | Situation | Warning |
 | --- | --- |
-| Not allowed to ask | `amalgm: not allowed to ask the runtime at '<endpoint>' (<reason>); running without a turn` |
+| A read, or a later repository, not allowed to ask | `amalgm: This process is not allowed to reach the runtime at '<endpoint>' (<reason>), most likely because it runs in a sandbox; reading without a turn` (`running` for a later repository of a write) |
+| The tag is not a valid id (a read, or a later repository) | `amalgm: Its extensions.amalgm is not a valid tag, so Git cannot ask; reading without a turn` |
 | The ask failed some other way | `amalgm: cannot ask the runtime at '<endpoint>' (<reason>); running without a turn` |
 | The deadline passed | `amalgm: no answer from the runtime for '<dir>'; running without a turn` |
 | The runtime closed without a byte | `amalgm: the runtime closed without answering for '<dir>'; running without a turn` |
 | `w` past the overall cap | `amalgm: waited too long for the turn on '<dir>'; running without a turn` |
 | `<commondir>` holds a newline | `amalgm: cannot name '<dir>' to the runtime; running without a turn` |
-| The tag is not a valid id | `amalgm: '<dir>' has a bad extensions.amalgm; running without a turn` |
 | The common directory cannot be identified | `amalgm: cannot identify '<dir>'; running without a turn` |
 
 And one line that is not a warning, on the first `w`:
@@ -307,24 +394,34 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.7`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.9`. `.amalgm.` in that line means the
 Git is ours.
 
-## 8. Taking the tag off by hand
+## 8. Taking the gate off
 
-On a computer with only stock Git, stock Git refuses a tagged repository.
-Stock Git can take the tag off itself, because `git config -f <file>` edits
-a file without opening the repository:
+Take off only what the gate put on, in this order, so that no Git ever
+reads a half-made gate as an ordinary repository:
 
 ```
-git config -f .git/config --unset extensions.amalgm
-git config -f .git/config core.repositoryformatversion 0
+git config -f <gitdir>/config core.repositoryformatversion 1
+git config -f <gitdir>/config --unset extensions.objectFormat    # SHA-256: set it to sha256
+git config -f <gitdir>/config --unset extensions.amalgm
+git config -f <gitdir>/config core.repositoryformatversion 0     # only if no other extensions.* remains
 ```
+
+Our Git runs these inside the repository. Stock Git runs them too, from
+outside it (`-f` edits the file, but inside the repository stock Git first
+reads the gate and stops at its object format). Another extension the
+repository had (`worktreeConfig`, `refStorage`) stays, at version 1. The
+index stays at version 4, which every Git reads.
 
 ## 9. What the turn does not cover
 
-- A Git that may not ask (section 5) or gets no answer by the deadline runs
-  without a turn.
+- A read that may not ask (section 5), a later repository of a write, and a
+  Git that gets no answer by the deadline run without a turn.
+- A sandbox that hides the endpoint (a private `/tmp`, another mount
+  namespace) makes the runtime look absent (`ENOENT`), and a write runs
+  without a turn instead of stopping. Measured in section 5.
 - Programs that read `.git` without our Git: libgit2 (Xcode's source
   control, Cargo, older GitKraken), JGit (Eclipse), go-git, dulwich,
   isomorphic-git. The tag keeps out those that check extensions (libgit2,
