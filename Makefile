@@ -1111,6 +1111,7 @@ LIB_OBJS += add-interactive.o
 LIB_OBJS += add-patch.o
 LIB_OBJS += advice.o
 LIB_OBJS += alias.o
+LIB_OBJS += amalgm-baton.o
 LIB_OBJS += alloc.o
 LIB_OBJS += apply.o
 LIB_OBJS += archive-tar.o

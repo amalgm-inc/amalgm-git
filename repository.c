@@ -1,4 +1,5 @@
 #include "git-compat-util.h"
+#include "amalgm-baton.h"
 #include "abspath.h"
 #include "repository.h"
 #include "hook.h"
@@ -259,11 +260,12 @@ void repo_set_worktree(struct repository *repo, const char *path)
 static int read_repository_format_from_commondir(struct repository_format *format,
 						 const char *commondir)
 {
-	int ret = 0;
+	int ret = 0, has_baton = amalgm_baton_take(commondir);
 	struct strbuf sb = STRBUF_INIT;
 
 	strbuf_addf(&sb, "%s/config", commondir);
 	read_repository_format(format, sb.buf);
+	amalgm_baton_check_mark(commondir, format->amalgm, has_baton);
 	strbuf_reset(&sb);
 
 	strbuf_release(&sb);

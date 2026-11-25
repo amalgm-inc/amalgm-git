@@ -312,6 +312,7 @@ libgit_sources = [
   'add-patch.c',
   'advice.c',
   'alias.c',
+  'amalgm-baton.c',
   'alloc.c',
   'apply.c',
   'archive-tar.c',

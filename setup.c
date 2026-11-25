@@ -23,6 +23,7 @@
 #include "trace.h"
 #include "trace2.h"
 #include "worktree.h"
+#include "amalgm-baton.h"
 
 enum allowed_bare_repo {
 	ALLOWED_BARE_REPO_EXPLICIT = 0,
@@ -711,6 +712,9 @@ static enum extension_result handle_extension(const char *var,
 	} else if (!strcmp(ext, "submodulepathconfig")) {
 		data->submodule_path_cfg = git_config_bool(var, value);
 		return EXTENSION_OK;
+	} else if (!strcmp(ext, "amalgm")) {
+		data->amalgm = git_config_bool(var, value);
+		return EXTENSION_OK;
 	}
 	return EXTENSION_UNKNOWN;
 }
@@ -754,11 +758,14 @@ static int read_and_verify_repository_format(struct repository_format *format,
 {
 	struct strbuf sb = STRBUF_INIT;
 	struct strbuf err = STRBUF_INIT;
-	int has_common;
+	int has_common, has_baton;
 
 	has_common = get_common_dir(&sb, gitdir);
+	has_baton = amalgm_baton_take(sb.buf);
 	strbuf_addstr(&sb, "/config");
 	read_repository_format(format, sb.buf);
+	strbuf_setlen(&sb, sb.len - strlen("/config"));
+	amalgm_baton_check_mark(sb.buf, format->amalgm, has_baton);
 	strbuf_release(&sb);
 
 	/*
