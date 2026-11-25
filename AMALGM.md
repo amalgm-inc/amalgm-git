@@ -259,6 +259,28 @@ on 2026-11-24 (`handoffs/git-baton-20261124`, sandbox probes):
 | Claude Code sandbox with the endpoint in `allowUnixSockets` | yes |
 | bwrap with `.git` read-only, Landlock with no socket rule | yes |
 
+The Windows rows were measured with a Python client, not Git: under
+Codex's Windows sandbox, started from an ssh session, no Git started at all
+(stock Git for Windows included; exit 0xC0000142, a DLL that failed to
+initialize), so no Windows Git row below was measured inside that sandbox.
+
+What a covered project's writes did inside each sandbox, at
+`v2.56.1.vfs.0.1.amalgm.7`, default settings, measured on 2026-11-24
+(`results/s2/*-sbx2-7.txt`, `linux-s7.txt`): add, commit, checkout, merge,
+stash and fetch.
+
+| Sandbox | Ran | Asked | Why it did not run |
+| --- | --- | --- | --- |
+| None, macOS, Linux, Windows | all six | every one | |
+| Codex, macOS and Linux, read-only and workspace-write | none | none | the sandbox keeps `.git` read-only (`index.lock`, `ORIG_HEAD.lock`, `FETCH_HEAD`: not permitted) |
+| Claude Code sandbox, macOS | all six | none | |
+| Claude Code sandbox, Linux | five | none | stash: the sandbox puts a device over `.bash_profile` in the project, and Git refuses it |
+| Codex, Windows | not measured | | no Git starts there from an ssh session |
+
+Every Git that ran or was refused without asking printed the one warning
+(section 6) and nothing else from Amalgm. How an agent behaves when its
+sandbox refuses Git: not seen in these runs.
+
 A Git that is not allowed to ask runs without a turn and says so once. To
 cover agents, add the endpoint to each agent's sandbox allowance; on
 Windows, serve the endpoint with the helper.
