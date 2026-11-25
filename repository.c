@@ -260,12 +260,15 @@ void repo_set_worktree(struct repository *repo, const char *path)
 static int read_repository_format_from_commondir(struct repository_format *format,
 						 const char *commondir)
 {
-	int ret = 0, has_baton = amalgm_baton_take(commondir);
+	int ret = 0;
 	struct strbuf sb = STRBUF_INIT;
 
 	strbuf_addf(&sb, "%s/config", commondir);
 	read_repository_format(format, sb.buf);
-	amalgm_baton_check_mark(commondir, format->amalgm, has_baton);
+	/* a covered repository: take the baton, then read it again */
+	if (format->version >= 1 && format->amalgm &&
+	    amalgm_baton_take(commondir, format->amalgm))
+		read_repository_format(format, sb.buf);
 	strbuf_reset(&sb);
 
 	strbuf_release(&sb);

@@ -1,0 +1,5 @@
+libidn2 (libidn2-0.dll), https://gitlab.com/libidn/libidn2
+Copyright (C) Simon Josefsson and others.
+Licence: GNU LGPL version 3 or later, or GNU GPL version 2 or later, at your
+choice. The LGPL version 3 text is libunistring/LICENSE.LIB beside this folder;
+the GPL version 2 text is Git's COPYING.

@@ -6,21 +6,19 @@
  * covered repository. AMALGM.md is the contract; this is our Git's side.
  */
 
-/*
- * Take the baton of the repository whose common directory is `commondir`
- * before reading anything in it, and keep it until this process exits.
- * Waits while the runtime holds it. Returns 0 when `commondir` has no
- * baton at all, else 1 (held, a copy, or a warning was printed).
- */
-int amalgm_baton_take(const char *commondir);
+/* The name of the Git command this process runs, sent when it asks. */
+void amalgm_baton_command(const char *name);
 
 /*
- * After the config is read: a repository marked `extensions.amalgm` that
- * has no baton at all gets one warning. `has_baton` is what take returned.
+ * Take the baton of the covered repository whose common directory is
+ * `commondir` and whose tag `extensions.amalgm` is `id`, and keep it until
+ * this process exits. Asks the runtime, then waits while the runtime
+ * holds the repository. Returns 1 when this process waited or took
+ * something, so the caller reads the repository's format again; else 0.
  */
-void amalgm_baton_check_mark(const char *commondir, int marked, int has_baton);
+int amalgm_baton_take(const char *commondir, const char *id);
 
-/* Let go of every baton this process holds (a watcher must not hold one). */
+/* Let go of every baton this process holds, for good (pager, fsmonitor). */
 void amalgm_baton_release(void);
 
 #endif

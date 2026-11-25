@@ -185,7 +185,7 @@ struct repository_format {
 	int worktree_config;
 	int relative_worktrees;
 	int submodule_path_cfg;
-	int amalgm;	/* extensions.amalgm: keep other Gits out */
+	char *amalgm;	/* extensions.amalgm: the id of a covered repository */
 	int is_bare;
 	int hash_algo;
 	int compat_hash_algo;

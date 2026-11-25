@@ -607,6 +607,7 @@ builtin_sources = [
   hook_list,
   'builtin/add.c',
   'builtin/am.c',
+  'builtin/amalgm-runtime.c',
   'builtin/annotate.c',
   'builtin/apply.c',
   'builtin/archive.c',
