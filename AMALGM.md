@@ -344,13 +344,38 @@ Each system's install is one folder that runs from wherever it is put: no
 file in it names a path from the build machine (RUNTIME_PREFIX). The runtime
 runs `<install>/bin/git` (`bin\git.exe` and its DLLs on Windows) and reads
 the system configuration from `<install>/etc/gitconfig`. The package ships
-that file empty; `amalgm.endpoint` is written into it there (section 2).
+that file holding the stock lines below; `amalgm.endpoint` is added to it
+there (section 2).
 It ships as the npm package `@amalgm/git-<platform>-<arch>` (darwin-arm64,
 darwin-x64, linux-x64, linux-arm64, win32-x64), built by
 `amalgm/build/package.sh`, with that folder at the package's top, Git's
 licence as `LICENSE` and each bundled library's licence under
 `share/licenses`. An npm package carries no links, so there are no dashed
 copies of builtins: each link of the install becomes a two-line script.
+
+A person who switches to our Git should see no difference, so the shipped
+`etc/gitconfig` makes ours answer as the Git the system already has
+(`amalgm/build/stock/`):
+
+- `[include] path` names each stock Git's system configuration at its
+  default place (Linux `/etc/gitconfig`; on a Mac the Command Line Tools',
+  Xcode's and Homebrew's; Git for Windows' for everyone and for one person).
+  Git passes over an include whose file is not there, so one list serves
+  every machine, and the stock Git's password helper, line endings,
+  symlinks, long paths, file cache and TLS backend apply to ours.
+- `amalgm.path` names the folders where those Gits keep the programs their
+  settings name (a password helper, git-lfs, `sh`). Ours searches them after
+  its own folders and before the `PATH` it was given, so
+  `credential.helper=osxkeychain` or `manager` runs the stock Git's own
+  helper, the one the keychain already trusts. Ours reads `amalgm.path`
+  from the system file only (`exec-cmd.c`).
+- Each build fixes the stock attributes file (`ETC_GITATTRIBUTES`), and the
+  Linux build opens the `editor` and `pager` the distribution chose, else
+  `vi` and `less`, as Debian's Git does.
+
+Setup therefore writes nothing beyond the endpoint line when the stock Git
+is at its default place; a stock Git kept anywhere else needs one more
+`[include] path` line and one more `amalgm.path` line.
 
 Two changes keep it whole without them:
 
@@ -365,10 +390,15 @@ Two changes keep it whole without them:
 
 The Windows install has no `sh`. Git runs a hook, a `!` alias, an editor or
 a pager directly when its command line holds no shell metacharacter (space,
-quote, backslash, `$`, `|`, `;` and the like); one that needs a shell fails
-unless an `sh` is on `PATH`. So do the commands Git itself writes in shell
-(`git submodule`, `git mergetool`, `git filter-branch`, and the rest of
-Git's `git-*.sh`).
+quote, backslash, `$`, `|`, `;` and the like); one that needs a shell uses
+Git for Windows' `sh` through `amalgm.path` when Git for Windows is
+installed, else an `sh` on `PATH`. With neither, it fails with `error:
+cannot spawn sh: No such file or directory` (`run-command.c`), never a
+crash. So do the commands Git itself writes in shell (`git submodule`, `git
+mergetool`, `git filter-branch`, and the rest of Git's `git-*.sh`). An `sh`
+shipped beside ours would cost 683,520 bytes (busybox-w32, one file) or
+5,846,589 bytes (MSYS2 `sh.exe` and `msys-2.0.dll`, which also needs a
+`tmp` folder beside it); either runs every such case.
 
 ### Measured (amalgm.7, 2026-11-25)
 
@@ -391,8 +421,9 @@ Transports, each checked against github.com:
   answers `Permission denied (publickey)` to a box with no key. Stock Git
   answers the same.
 - On Windows, a `GIT_SSH_COMMAND` holding a space (`ssh -o BatchMode=yes`)
-  ends our Git with 0xC0000005 instead of an error, because there is no
-  `sh`. A bare program path works.
+  needs an `sh` (above). amalgm.7 ended with 0xC0000005 when none was
+  found; amalgm.8 fails with `error: cannot spawn sh` and `fatal: unable to
+  fork`. A bare program path works without one.
 
 Time per command, as a median over 200 runs (40 for `status` on the large
 repository). Covered means tagged, with the stand-in runtime listening.
@@ -420,7 +451,10 @@ Stock's large-repository `status` on Windows was 175 to 186 ms in the
 Stage 1b runs and 71.5 ms in this one, while ours stayed at 165 to 174 ms.
 Git for Windows' system configuration sets `core.fscache=true` (along with
 `core.symlinks`, `core.longpaths`, `core.autocrlf`, `http.sslBackend=schannel`
-and `credential.helper=manager`). Ours sets none of these.
+and `credential.helper=manager`). amalgm.7 set none of these. amalgm.8
+includes that file, so ours takes them: large-repository `status`, median of
+40, is 38.14 ms for ours and 62.12 ms for stock (204.25 and 231.45 ms with
+`core.fscache=false`).
 
 Setting and clearing the tag:
 
