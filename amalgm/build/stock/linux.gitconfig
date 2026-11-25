@@ -1,0 +1,6 @@
+# The stock Git of a Linux distribution (amalgm/build/stock/README.md)
+[include]
+	path = /etc/gitconfig
+[amalgm]
+	path = /usr/lib/git-core
+	path = /usr/libexec/git-core

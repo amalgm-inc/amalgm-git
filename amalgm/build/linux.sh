@@ -27,6 +27,11 @@ arm64 | aarch64)
 esac
 
 rm -rf "$PREFIX"
-build_into "$PREFIX" "$@"
+# a distribution's Git reads /etc/gitattributes, and Debian's opens the
+# `editor` and `pager` the system chose; where there are none, Git's own
+build_into "$PREFIX" "$@" ETC_GITATTRIBUTES=/etc/gitattributes \
+	DEFAULT_EDITOR='$$(command -v editor || echo vi)' \
+	DEFAULT_PAGER='$$(command -v pager || echo less)'
+stock_config "$PREFIX" linux
 file "$PREFIX/bin/git"
 echo "installed $(size "$PREFIX") in $PREFIX"

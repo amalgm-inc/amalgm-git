@@ -1,0 +1,12 @@
+# Git for Windows, installed for everyone or for one person
+# (amalgm/build/stock/README.md)
+[include]
+	path = C:/Program Files/Git/etc/gitconfig
+	path = ~/AppData/Local/Programs/Git/etc/gitconfig
+[amalgm]
+	path = C:/Program Files/Git/ucrt64/bin
+	path = C:/Program Files/Git/mingw64/bin
+	path = C:/Program Files/Git/usr/bin
+	path = ~/AppData/Local/Programs/Git/ucrt64/bin
+	path = ~/AppData/Local/Programs/Git/mingw64/bin
+	path = ~/AppData/Local/Programs/Git/usr/bin

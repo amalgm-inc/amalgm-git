@@ -29,6 +29,12 @@ build_into() {
 	[ -e "$prefix/etc/gitconfig" ] || : >"$prefix/etc/gitconfig"
 }
 
+# stock_config <prefix> <mac|linux|windows>: the system configuration that
+# makes ours answer as the Git the system already has (stock/README.md)
+stock_config() {
+	cp "$ROOT/amalgm/build/stock/$2.gitconfig" "$1/etc/gitconfig"
+}
+
 # size <dir>: bytes of its files, links counted once (Git for Windows' SDK has no du)
 size() {
 	find "$1" -type f -exec cat {} + | wc -c | awk '{printf "%.1f MB\n", $1 / 1048576}'

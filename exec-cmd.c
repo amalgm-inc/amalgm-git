@@ -1,5 +1,6 @@
 #include "git-compat-util.h"
 #include "abspath.h"
+#include "config.h"
 #include "environment.h"
 #include "exec-cmd.h"
 #include "gettext.h"
@@ -330,6 +331,40 @@ static void add_path(struct strbuf *out, const char *path)
 	}
 }
 
+#ifdef RUNTIME_PREFIX
+/*
+ * Amalgm: each `amalgm.path` in this install's system configuration names a
+ * folder of the Git this one stands in for (its credential helper, its sh,
+ * git-lfs), searched after this Git's own folders and before the PATH it
+ * was given, as that Git's own wrapper would put it. A folder that is not
+ * there is passed over. Only the system file is read, so a repository or a
+ * person's own configuration can never change where Git finds programs.
+ */
+static int add_stock_path(const char *key, const char *value,
+			  const struct config_context *ctx UNUSED, void *data)
+{
+	if (value && !strcmp(key, "amalgm.path")) {
+		char *dir = interpolate_path(value, 0);
+		if (dir && is_directory(dir))
+			add_path(data, dir);
+		free(dir);
+	}
+	return 0;
+}
+
+static void add_stock_paths(struct strbuf *out)
+{
+	char *file;
+
+	if (!git_config_system())
+		return;
+	file = git_system_config();
+	if (!access(file, R_OK))
+		git_config_from_file(add_stock_path, file, out);
+	free(file);
+}
+#endif
+
 void setup_path(void)
 {
 	const char *exec_path = git_exec_path();
@@ -345,6 +380,7 @@ void setup_path(void)
 	 * the exec path needs no copy of it.
 	 */
 	add_path(&new_path, executable_dirname);
+	add_stock_paths(&new_path);
 #endif
 
 	if (old_path)

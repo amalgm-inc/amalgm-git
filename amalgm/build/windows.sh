@@ -15,7 +15,10 @@ FLAGS=$(echo "$FLAGS" | sed 's/INSTALL_SYMLINKS=1//')
 # Git for Windows keeps its system configuration one folder above its
 # prefix (../etc/gitconfig, for its /mingw64 layout); ours is inside the
 # install, beside bin, as on the other systems
-build_into "$PREFIX" ETC_GITCONFIG=etc/gitconfig
+# and reads Git for Windows' attributes (its Word and PDF diff lines)
+build_into "$PREFIX" ETC_GITCONFIG=etc/gitconfig \
+	ETC_GITATTRIBUTES="C:/Program Files/Git/etc/gitattributes"
+stock_config "$PREFIX" windows
 
 # every DLL the programs need, and the DLLs those need, from the SDK. A
 # program names each DLL it imports as text; a name that is no DLL in the

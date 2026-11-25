@@ -1,0 +1,11 @@
+# The stock Gits of a Mac, Apple's first (amalgm/build/stock/README.md)
+[include]
+	path = /Library/Developer/CommandLineTools/usr/share/git-core/gitconfig
+	path = /Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig
+	path = /opt/homebrew/etc/gitconfig
+	path = /usr/local/etc/gitconfig
+[amalgm]
+	path = /opt/homebrew/opt/git/libexec/git-core
+	path = /usr/local/opt/git/libexec/git-core
+	path = /Library/Developer/CommandLineTools/usr/libexec/git-core
+	path = /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core

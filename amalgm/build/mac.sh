@@ -11,7 +11,8 @@ TMP=$(mktemp -d)
 for arch in arm64 x86_64; do
 	# the system iconv, not Homebrew's, so the Git runs where Homebrew is not
 	build_into "$TMP/$arch" CFLAGS="-O2 -arch $arch" LDFLAGS="-arch $arch" \
-		USE_HOMEBREW_LIBICONV= NEEDS_GOOD_LIBICONV= HOMEBREW_PREFIX=/nonexistent
+		USE_HOMEBREW_LIBICONV= NEEDS_GOOD_LIBICONV= HOMEBREW_PREFIX=/nonexistent \
+		ETC_GITATTRIBUTES=/Library/Developer/CommandLineTools/usr/share/git-core/gitattributes
 done
 
 rm -rf "$PREFIX"
@@ -24,6 +25,7 @@ find . -type f | while read -r f; do
 	fi
 done
 rm -rf "$TMP"
+stock_config "$PREFIX" mac
 "$PREFIX/bin/git" version
 lipo -archs "$PREFIX/bin/git"
 echo "installed $(size "$PREFIX") in $PREFIX"
