@@ -12,7 +12,10 @@ rm -rf "$PREFIX"
 # Windows has no symlinks for everyone: links stay as copies of git.exe
 # only where Git needs them (SKIP_DASHED_BUILT_INS keeps those few).
 FLAGS=$(echo "$FLAGS" | sed 's/INSTALL_SYMLINKS=1//')
-build_into "$PREFIX"
+# Git for Windows keeps its system configuration one folder above its
+# prefix (../etc/gitconfig, for its /mingw64 layout); ours is inside the
+# install, beside bin, as on the other systems
+build_into "$PREFIX" ETC_GITCONFIG=etc/gitconfig
 
 # every DLL the programs need, and the DLLs those need, from the SDK. A
 # program names each DLL it imports as text; a name that is no DLL in the

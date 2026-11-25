@@ -54,7 +54,9 @@ file `git config --system` edits; `GIT_CONFIG_SYSTEM` names another file):
 
 Our builds are relocatable, so the system configuration is
 `<install>/etc/gitconfig`, inside our Git's own folder, on all three
-systems. A setting in a repository's, user's or global configuration is
+systems. Each build ships it empty, so whoever can write the install
+folder (the user, for an install in the user's own folders) can run
+`git config --system` without admin. A setting in a repository's, user's or global configuration is
 ignored, so a repository cannot point our Git at another listener.
 
 ## 3. What our Git does
@@ -284,7 +286,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.3`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.4`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the tag off by hand
