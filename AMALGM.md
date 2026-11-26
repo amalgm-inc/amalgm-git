@@ -34,7 +34,7 @@ Amalgm puts on the whole **gate**:
 	repositoryformatversion = 2
 [extensions]
 	amalgm = <id>
-	objectFormat = needs-amalgm-git-do-not-remove
+	objectFormat = run-amalgm-setup-or-use-amalgm-git
 [index]
 	version = 4
 ```
@@ -47,13 +47,13 @@ and its index is written at version 4.
   apart by their common directory.
 - `repositoryformatversion = 2` is a version no other Git reads. Our Git
   reads version 2 only when the tag is there.
-- `objectFormat = needs-amalgm-git-do-not-remove` names the hash (SHA-1); a SHA-256
-  repository carries `needs-amalgm-git-sha256-do-not-remove`. Our Git reads these two
+- `objectFormat = run-amalgm-setup-or-use-amalgm-git` names the hash (SHA-1); a SHA-256
+  repository carries `run-amalgm-setup-or-use-amalgm-git-sha256`. Our Git reads these two
   names as SHA-1 and SHA-256. Every other Git stops at the value and prints
   it, so the person reads what to do:
 
   ```
-  error: invalid value for 'extensions.objectformat': 'needs-amalgm-git-do-not-remove'
+  error: invalid value for 'extensions.objectformat': 'run-amalgm-setup-or-use-amalgm-git'
   fatal: bad config line 9 in file .git/config
   ```
 
@@ -64,7 +64,9 @@ Every other reader refuses the gate before it reads or writes anything:
 stock Git, Apple's and Git for Windows (`config --get` included), libgit2
 (pygit2, LibGit2Sharp), JGit, go-git, dulwich and gitoxide
 (`handoffs/git-baton-20261124/results/s4`). isomorphic-git's `log` still
-reads and its `branch` still writes a ref.
+reads, and its `branch`, `tag`, `deleteBranch`, `renameBranch`, `writeRef`,
+`setConfig`, `addRemote` and `fetch` still write refs, config and packs
+(`handoffs/git-baton-20261124/results/s5/clients`).
 
 **Putting the gate on.** Our Git refuses a half-made gate (version 2
 without the tag), so the order is fixed:
@@ -75,7 +77,7 @@ git update-index --index-version 4
 git config core.repositoryformatversion 1
 git config extensions.amalgm <id>
 git config core.repositoryformatversion 2
-git config extensions.objectFormat needs-amalgm-git-do-not-remove    # or needs-amalgm-git-sha256-do-not-remove
+git config extensions.objectFormat run-amalgm-setup-or-use-amalgm-git    # or run-amalgm-setup-or-use-amalgm-git-sha256
 ```
 
 Taking it off is section 8.

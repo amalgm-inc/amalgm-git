@@ -181,8 +181,8 @@ int daemonize(void);
  * names as SHA-1 and SHA-256, and version 2 only with extensions.amalgm.
  */
 #define AMALGM_REPO_VERSION 2
-#define AMALGM_GATE_SHA1 "needs-amalgm-git-do-not-remove"
-#define AMALGM_GATE_SHA256 "needs-amalgm-git-sha256-do-not-remove"
+#define AMALGM_GATE_SHA1 "run-amalgm-setup-or-use-amalgm-git"
+#define AMALGM_GATE_SHA256 "run-amalgm-setup-or-use-amalgm-git-sha256"
 
 /*
  * You _have_ to initialize a `struct repository_format` using
