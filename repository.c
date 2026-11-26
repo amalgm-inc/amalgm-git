@@ -266,7 +266,7 @@ static int read_repository_format_from_commondir(struct repository_format *forma
 	strbuf_addf(&sb, "%s/config", commondir);
 	read_repository_format(format, sb.buf);
 	/* a covered repository: take the baton, then read it again */
-	if (format->version >= 1 && format->amalgm &&
+	if (format->amalgm &&	/* covered: tagged, at any format version */
 	    amalgm_baton_take(commondir, format->amalgm, 0))
 		read_repository_format(format, sb.buf);
 	strbuf_reset(&sb);

@@ -21,7 +21,13 @@ connection.
 
 A repository is **covered** when the `config` of its common Git directory
 (`.git` for an ordinary checkout; the main checkout's `.git` for a linked
-worktree; the directory itself for a bare repository) carries the **gate**:
+worktree; the directory itself for a bare repository) carries the **tag**,
+`extensions.amalgm`, at any format version. `git config --remove-section
+core` or `--unset core.repositoryformatversion` takes the version away, and
+the repository stays covered: our Git still asks, and every other Git still
+stops at the object format.
+
+Amalgm puts on the whole **gate**:
 
 ```
 [core]
@@ -415,7 +421,7 @@ And one line that is not a warning, on the first `w`:
 ## 7. Telling our Git apart
 
 `git version` prints `git version <base>.amalgm.<n>`, for example
-`git version 2.56.1.vfs.0.1.amalgm.11`. `.amalgm.` in that line means the
+`git version 2.56.1.vfs.0.1.amalgm.13`. `.amalgm.` in that line means the
 Git is ours.
 
 ## 8. Taking the gate off

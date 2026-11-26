@@ -775,7 +775,7 @@ static int read_and_verify_repository_format(struct repository_format *format,
 	dirlen = sb.len;
 	strbuf_addstr(&sb, "/config");
 	read_repository_format(format, sb.buf);
-	if (format->version >= 1 && format->amalgm) {
+	if (format->amalgm) {	/* covered: tagged, at any format version */
 		/* a covered repository: take the baton, then read it again */
 		char *dir = xstrndup(sb.buf, dirlen);
 
@@ -893,8 +893,13 @@ int read_repository_format(struct repository_format *format, const char *path)
 	format->hash_algo = GIT_HASH_SHA1_LEGACY;
 	git_config_from_file(check_repo_format, path, format);
 	if (format->version == -1) {
+		/* covered: tagged, at any format version, so the tag outlives the clear */
+		char *amalgm = format->amalgm;
+
+		format->amalgm = NULL;
 		clear_repository_format(format);
 		format->hash_algo = GIT_HASH_SHA1_LEGACY;
+		format->amalgm = amalgm;
 	}
 	return format->version;
 }

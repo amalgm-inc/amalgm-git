@@ -947,7 +947,7 @@ static void amalgm_baton_dashed(const char **argv)
 	if (!discover_git_directory(&commondir, &gitdir)) {
 		strbuf_addf(&config, "%s/config", commondir.buf);
 		read_repository_format(&format, config.buf);
-		if (format.version >= 1 && format.amalgm)
+		if (format.amalgm)	/* covered: tagged, at any format version */
 			amalgm_baton_take(commondir.buf, format.amalgm, 1);
 	}
 	clear_repository_format(&format);
