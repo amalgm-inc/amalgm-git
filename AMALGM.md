@@ -95,23 +95,27 @@ A repository without the tag is not covered: our Git asks nothing.
 
 ## 2. Where the runtime listens
 
-Our Git reads one setting, from Git's **system** configuration only (the
-file `git config --system` edits; `GIT_CONFIG_SYSTEM` names another file):
+Each repository names the runtime that keeps it, in one file inside its
+common Git directory:
 
 ```
-[amalgm]
-	endpoint = <path>
+<commondir>/.amalgm/endpoint
 ```
+
+Its first line is the endpoint (a trailing CR or LF is dropped):
 
 - macOS and Linux: the path of a Unix stream socket.
 - Windows: the name of a named pipe, `\\.\pipe\<name>`.
 
-Our builds are relocatable, so the system configuration is
-`<install>/etc/gitconfig`, inside our Git's own folder, on all three
-systems. Each build ships it empty, so whoever can write the install
-folder (the user, for an install in the user's own folders) can run
-`git config --system` without admin. A setting in a repository's, user's or global configuration is
-ignored, so a repository cannot point our Git at another listener.
+The runtime that tags a repository writes this file beside the tag and
+removes it when the tag comes off. `.amalgm` is local-only to Amalgm, so the
+file never travels: a computer that receives a tagged repository has no
+endpoint for it until its own runtime keeps it and writes its own. Nothing
+in the install, the user's or any Git configuration names an endpoint, so
+two runtimes on one computer (two homes, or two runtimes of one person) each
+hear only the Gits of the repositories they keep, and restarting one never
+touches another. Whoever can write a repository's `.amalgm/endpoint` can
+already write its hooks, so the file gives no one a reach they lacked.
 
 ## 3. What our Git does
 
@@ -177,7 +181,7 @@ and then, before it reads anything else of the repository:
    | What happens | Meaning | Git does |
    | --- | --- | --- |
    | `g` or any byte but `w` | go | holds the turn; step 5 |
-   | No endpoint is set | no runtime on this computer | goes on, silently |
+   | No endpoint file | no runtime keeps this repository here | goes on, silently |
    | No such socket or pipe; the socket refuses (`ENOENT`, `ECONNREFUSED`, `ERROR_FILE_NOT_FOUND`) | nobody listening | goes on, silently |
    | Not allowed to connect (`EPERM`, `EACCES`, `ERROR_ACCESS_DENIED`, or `socket()` itself refused) | a sandbox stands between Git and the runtime | a write stops; a read runs, silently, with optional locks off (below) |
    | The runtime closes without a byte | the runtime stopped mid-ask | one warning; runs without a turn |
@@ -198,7 +202,7 @@ and then, before it reads anything else of the repository:
    a process opens can stop it; a repository it reaches later (a
    submodule, after work began) warns and runs without a turn, so a stop
    never leaves a command half done. A runtime that is not there
-   (`ENOENT`, `ECONNREFUSED`, no endpoint) stops nothing.
+   (`ENOENT`, `ECONNREFUSED`, no endpoint file) stops nothing.
 
    **Which commands read** is decided from the command line alone, by the
    command and its arguments (`amalgm_command_reads`, the one list: the
@@ -261,7 +265,7 @@ default security cannot be opened by a Git inside an agent's sandbox
 AMALGM_BATON_RUNTIME=1 git amalgm-runtime <endpoint>
 ```
 
-One per computer. It listens on `<endpoint>` (a Unix socket made with mode
+One per runtime. It listens on `<endpoint>` (a Unix socket made with mode
 0600, or a named pipe that the user, sandboxed processes of the user and
 app containers may open; remote clients are refused), and speaks to the
 runtime in lines on its standard input and output. Every line is words
@@ -470,8 +474,8 @@ Each system's install is one folder that runs from wherever it is put: no
 file in it names a path from the build machine (RUNTIME_PREFIX). The runtime
 runs `<install>/bin/git` (`bin\git.exe` and its DLLs on Windows) and reads
 the system configuration from `<install>/etc/gitconfig`. The package ships
-that file holding the stock lines below; `amalgm.endpoint` is added to it
-there (section 2).
+that file holding the stock lines below, and nothing writes to it after:
+the install carries no runtime's state (section 2).
 It ships as the npm package `@amalgm/git-<platform>-<arch>` (darwin-arm64,
 darwin-x64, linux-x64, linux-arm64, win32-x64), built by
 `amalgm/build/package.sh`, with that folder at the package's top, Git's
@@ -499,8 +503,8 @@ A person who switches to our Git should see no difference, so the shipped
   Linux build opens the `editor` and `pager` the distribution chose, else
   `vi` and `less`, as Debian's Git does.
 
-Setup therefore writes nothing beyond the endpoint line when the stock Git
-is at its default place; a stock Git kept anywhere else needs one more
+Setup therefore writes nothing to the install when the stock Git is at its
+default place; a stock Git kept anywhere else needs one more
 `[include] path` line and one more `amalgm.path` line.
 
 Two changes keep it whole without them:

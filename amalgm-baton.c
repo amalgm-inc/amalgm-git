@@ -2,8 +2,9 @@
  * The Amalgm baton, our Git's side. AMALGM.md is the contract.
  *
  * A covered repository's config carries `extensions.amalgm`. Before this
- * process reads such a repository it asks the runtime, at the endpoint
- * named by the system config's `amalgm.endpoint`, with one line, and
+ * process reads such a repository it asks the runtime that keeps it, at
+ * the endpoint that runtime wrote in `<commondir>/.amalgm/endpoint`, with
+ * one line, and
  * waits for `g`; each `w` means "still waiting" and restarts the
  * deadline. It keeps that connection open until it exits, so the runtime
  * learns when the command ends however it ends.
@@ -54,8 +55,6 @@ static struct string_list amalgm_held = STRING_LIST_INIT_DUP;
 static const char *amalgm_cmd = "?";	/* a program that never names its command writes */
 static int amalgm_reads;	/* this command only reads the repository */
 static int amalgm_decided;	/* a repository was decided: work may have begun */
-static char *amalgm_endpoint;
-static int amalgm_endpoint_read;
 static int amalgm_waiting_said;
 
 enum amalgm_ask {
@@ -336,31 +335,28 @@ void amalgm_baton_command(const char *name, int argc, const char **argv)
 	amalgm_reads = amalgm_command_reads(amalgm_cmd, argc, argv);
 }
 
-static int amalgm_endpoint_cb(const char *var, const char *value,
-			      const struct config_context *ctx UNUSED,
-			      void *data UNUSED)
+/*
+ * The endpoint of the runtime that keeps the repository at `commondir`: the
+ * first line of `<commondir>/.amalgm/endpoint`, which that runtime writes
+ * beside the tag. `.amalgm` is local-only, so the file never travels with
+ * the repository. NULL when there is none: no runtime keeps it here.
+ */
+static char *amalgm_read_endpoint(const char *commondir)
 {
-	if (!strcmp(var, "amalgm.endpoint")) {
-		free(amalgm_endpoint);
-		amalgm_endpoint = xstrdup(value ? value : "");
-	}
-	return 0;
-}
+	struct strbuf path = STRBUF_INIT, buf = STRBUF_INIT;
+	size_t len;
 
-/* `amalgm.endpoint` from the system config only */
-static const char *amalgm_get_endpoint(void)
-{
-	if (!amalgm_endpoint_read) {
-		amalgm_endpoint_read = 1;
-		if (git_config_system()) {
-			char *path = git_system_config();
-
-			if (path && !access(path, R_OK))
-				git_config_from_file(amalgm_endpoint_cb, path, NULL);
-			free(path);
-		}
+	strbuf_addf(&path, "%s/.amalgm/endpoint", commondir);
+	if (strbuf_read_file(&buf, path.buf, 256) < 0)
+		strbuf_reset(&buf);
+	strbuf_release(&path);
+	len = strcspn(buf.buf, "\r\n");
+	strbuf_setlen(&buf, len);
+	if (!buf.len) {
+		strbuf_release(&buf);
+		return NULL;
 	}
-	return amalgm_endpoint && *amalgm_endpoint ? amalgm_endpoint : NULL;
+	return strbuf_detach(&buf, NULL);
 }
 
 static int amalgm_valid_id(const char *id)
@@ -948,25 +944,26 @@ static void amalgm_fenced(const struct amalgm_hold *h, int may_stop,
 static int amalgm_ask_for(const char *key, struct amalgm_hold *h, int may_stop)
 {
 	struct strbuf why = STRBUF_INIT;
-	const char *endpoint;
 	enum amalgm_ask asked;
-	char *abs, *line;
+	char *endpoint, *abs, *line;
 
-	endpoint = amalgm_get_endpoint();
+	endpoint = amalgm_read_endpoint(h->dir);
 	if (!endpoint)
-		return 0;	/* no runtime on this computer */
+		return 0;	/* no runtime keeps this repository here */
 	if (!amalgm_valid_id(h->id)) {
 		if (may_stop && !amalgm_reads)
 			die(_("amalgm: '%s' has an extensions.amalgm that is not a valid tag, so Git cannot ask for its turn. Nothing was changed."),
 			    h->dir);
 		warning(_("amalgm: '%s' has an extensions.amalgm that is not a valid tag; running without a turn"),
 			h->dir);
+		free(endpoint);
 		return 0;
 	}
 	abs = absolute_pathdup(h->dir);
 	if (strchr(abs, '\n')) {
 		warning(_("amalgm: cannot name '%s' to the runtime; running without a turn"), h->dir);
 		free(abs);
+		free(endpoint);
 		return 0;
 	}
 	line = xstrfmt("amalgm 2 %s %s %s %s\n", h->id, amalgm_reads ? "read" : "write",
@@ -1004,6 +1001,7 @@ static int amalgm_ask_for(const char *key, struct amalgm_hold *h, int may_stop)
 		break;
 	}
 	strbuf_release(&why);
+	free(endpoint);
 	return 1;
 }
 

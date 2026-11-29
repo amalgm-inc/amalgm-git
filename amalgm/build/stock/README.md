@@ -3,7 +3,7 @@
 Setup puts our Git first on the PATH, in place of the Git the person had.
 These files make ours answer as that Git did, with nothing written per
 machine: each is copied unchanged into the install as `etc/gitconfig`, the
-system configuration the runtime later adds its endpoint to.
+system configuration, which nothing writes after.
 
 - `[include] path` names the system configuration of each stock Git at its
   default place. Git passes over an include whose file is not there, so one

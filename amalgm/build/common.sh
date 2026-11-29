@@ -23,8 +23,8 @@ build_into() {
 	rm -rf "$prefix/share/gitweb" "$prefix/share/perl5"
 	mkdir -p "$prefix/share/licenses/git"
 	cp "$ROOT/COPYING" "$ROOT/LGPL-2.1" "$prefix/share/licenses/git/"
-	# the system configuration the runtime writes its endpoint into with
-	# `git config --system`; Git makes the file but not its folder
+	# the system configuration, which stock_config fills and nothing writes
+	# after; Git makes the file but not its folder
 	mkdir -p "$prefix/etc"
 	[ -e "$prefix/etc/gitconfig" ] || : >"$prefix/etc/gitconfig"
 }
